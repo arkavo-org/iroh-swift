@@ -1335,14 +1335,19 @@ pub async fn fetch_to_path_on(
 /// the same QUIC connection. If `conn` itself was closed by the remote peer or
 /// idle timeout, returns [`OperationError::ConnectionClosed`].
 ///
-/// `max_size == u64::MAX` means no extra limit beyond `length`; `timeout_ms == 0`
-/// means no timeout.
+/// `max_blob_size == u64::MAX` means no cap on the announced total `blob_size`;
+/// when smaller than the announced `blob_size`, the request stops at the 8-byte
+/// size header with [`OperationError::SizeLimitExceeded(blob_size)`] before any
+/// content chunks are read (matching [`fetch_to_path`]).
+/// `max_size == u64::MAX` means no extra limit on the returned slice beyond
+/// `length`; `timeout_ms == 0` means no timeout.
 #[allow(clippy::too_many_arguments)]
 pub async fn get_byte_range_on(
     conn: &Connection,
     hash: Hash,
     offset: u64,
     length: u64,
+    max_blob_size: u64,
     max_size: u64,
     timeout_ms: u64,
     cancel: &CancellationToken,
@@ -1401,6 +1406,10 @@ pub async fn get_byte_range_on(
             .next()
             .await
             .map_err(|e| header_error_on_connection(conn, e))?;
+
+        if blob_size > max_blob_size {
+            return Err(OperationError::SizeLimitExceeded(blob_size));
+        }
 
         let effective_start = offset.min(blob_size);
         let effective_end = req_end.min(blob_size);
@@ -3204,6 +3213,7 @@ mod tests {
                     offset,
                     length,
                     u64::MAX,
+                    u64::MAX,
                     0,
                     &cancel,
                     |d, t| progress.push((d, t)),
@@ -3231,6 +3241,7 @@ mod tests {
                     empty_hash,
                     offset,
                     length,
+                    u64::MAX,
                     u64::MAX,
                     0,
                     &cancel,
@@ -3291,6 +3302,7 @@ mod tests {
                         offset,
                         length,
                         u64::MAX,
+                        u64::MAX,
                         0,
                         &cancel,
                         |_, _| {},
@@ -3341,6 +3353,7 @@ mod tests {
                 0,
                 100,
                 u64::MAX,
+                u64::MAX,
                 0,
                 &cancel,
                 |_, _| {},
@@ -3349,7 +3362,34 @@ mod tests {
         assert!(matches!(err, OperationError::NotFound), "got {err:?}");
         assert!(!conn.is_closed());
 
-        // 2. Effective range larger than max_size -> SizeLimitExceeded.
+        // 2a. Total blob size larger than max_blob_size -> SizeLimitExceeded(blob_size)
+        //     before any progress or content chunks are read.
+        let mut rejected_progress = Vec::new();
+        let err = client
+            .runtime()
+            .block_on(get_byte_range_on(
+                conn.connection(),
+                hash,
+                0,
+                16,
+                data.len() as u64 - 1,
+                u64::MAX,
+                0,
+                &cancel,
+                |d, t| rejected_progress.push((d, t)),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(err, OperationError::SizeLimitExceeded(n) if n == data.len() as u64),
+            "got {err:?}"
+        );
+        assert!(
+            rejected_progress.is_empty(),
+            "no progress before max_blob_size accepts the size header"
+        );
+        assert!(!conn.is_closed());
+
+        // 2b. Effective range larger than max_size -> SizeLimitExceeded.
         let err = client
             .runtime()
             .block_on(get_byte_range_on(
@@ -3357,6 +3397,7 @@ mod tests {
                 hash,
                 100,
                 10_000,
+                u64::MAX,
                 5_000,
                 0,
                 &cancel,
@@ -3378,6 +3419,7 @@ mod tests {
                 u64::MAX - 10,
                 20,
                 u64::MAX,
+                u64::MAX,
                 0,
                 &cancel,
                 |_, _| {},
@@ -3398,6 +3440,7 @@ mod tests {
                     0,
                     1024,
                     u64::MAX,
+                    u64::MAX,
                     0,
                     &cancelled,
                     |_, _| {},
@@ -3410,7 +3453,7 @@ mod tests {
         assert!(matches!(err, OperationError::Cancelled), "got {err:?}");
         assert!(!conn.is_closed());
 
-        // Connection is still healthy and serves a valid range request.
+        // Connection is still healthy and serves a valid range request at exact max_blob_size.
         let ok = client
             .runtime()
             .block_on(get_byte_range_on(
@@ -3418,7 +3461,8 @@ mod tests {
                 hash,
                 4096,
                 2048,
-                u64::MAX,
+                data.len() as u64,
+                2048,
                 0,
                 &cancel,
                 |_, _| {},
@@ -3480,6 +3524,7 @@ mod tests {
                 1000,
                 500,
                 u64::MAX,
+                u64::MAX,
                 0,
                 &cancel,
                 |_, _| {},
@@ -3513,6 +3558,7 @@ mod tests {
                 0,
                 10,
                 u64::MAX,
+                u64::MAX,
                 0,
                 &cancel,
                 |_, _| {},
@@ -3533,6 +3579,7 @@ mod tests {
                 hash1,
                 0,
                 10,
+                u64::MAX,
                 u64::MAX,
                 0,
                 &cancel,
@@ -3610,7 +3657,9 @@ mod tests {
                 .await
                 .unwrap();
             let cancel = CancellationToken::new();
-            let res = get_byte_range_on(&conn, hash, 0, 1, u64::MAX, 0, &cancel, |_, _| {}).await;
+            let res =
+                get_byte_range_on(&conn, hash, 0, 1, u64::MAX, u64::MAX, 0, &cancel, |_, _| {})
+                    .await;
             conn.close(VarInt::from_u32(0), b"done");
             let _ = server_task.await;
             match res {

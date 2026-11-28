@@ -233,6 +233,22 @@ struct FetchRangeTests {
         #expect(notFoundErr?.isNotFound == true)
         #expect(!conn.isClosed)
 
+        let rejectedLog = ProgressLog()
+        do {
+            _ = try await conn.fetchRange(
+                hash: hash,
+                offset: 0,
+                length: 16,
+                maxBlobSize: UInt64(data.count - 1),
+                progress: { rejectedLog.append($0, $1) }
+            )
+            Issue.record("expected sizeLimitExceeded for maxBlobSize")
+        } catch IrohError.sizeLimitExceeded(let size) {
+            #expect(size == UInt64(data.count))
+        }
+        #expect(rejectedLog.all.isEmpty)
+        #expect(!conn.isClosed)
+
         do {
             _ = try await conn.fetchRange(hash: hash, offset: 100, length: 10_000, maxSize: 5_000)
             Issue.record("expected sizeLimitExceeded")
@@ -258,8 +274,13 @@ struct FetchRangeTests {
             #expect(timeoutErr?.isTimeout == true)
         }
 
-        // Connection still works after all per-stream failures.
-        let ok = try await conn.fetchRange(hash: hash, offset: 4_096, length: 2_048)
+        // Connection still works after all per-stream failures, including exact maxBlobSize.
+        let ok = try await conn.fetchRange(
+            hash: hash,
+            offset: 4_096,
+            length: 2_048,
+            maxBlobSize: UInt64(data.count)
+        )
         #expect(ok.blobSize == UInt64(data.count))
         #expect(ok.data == data[4_096..<6_144])
 

@@ -947,8 +947,11 @@ void iroh_connect_to_node(const struct IrohNodeHandle *handle,
  * `GetRequest`, verifying every chunk against `hash_hex` (BLAKE3 / bao-tree).
  * Does not close `conn_handle` and does not write to the local store.
  *
- * `max_size` of `u64::MAX` means no extra limit beyond `length`; `timeout_ms`
- * of 0 means no timeout.
+ * `max_blob_size` of `u64::MAX` means no limit on total blob size; when smaller
+ * than the announced blob size, the fetch fails at the size header with
+ * `SizeLimitExceeded(blob_size)` before reading any content chunks.
+ * `max_size` of `u64::MAX` means no extra limit on the returned slice beyond
+ * `length`; `timeout_ms` of 0 means no timeout.
  *
  * Returns immediately; the transfer runs on the node's runtime and can be
  * cancelled with `iroh_cancel_token_cancel(cancel_token)`.
@@ -964,6 +967,7 @@ void iroh_connection_fetch_range(const struct IrohConnectionHandle *connHandle,
                                  const char *hashHex,
                                  uint64_t offset,
                                  uint64_t length,
+                                 uint64_t maxBlobSize,
                                  uint64_t maxSize,
                                  uint64_t timeoutMs,
                                  const struct IrohCancelToken *cancelToken,

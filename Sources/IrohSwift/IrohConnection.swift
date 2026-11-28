@@ -72,6 +72,9 @@ public final class IrohConnection: Sendable {
     ///   - hash: The blob's BLAKE3 hash, 64 hex characters.
     ///   - offset: Starting byte offset in the blob.
     ///   - length: Maximum number of bytes to read.
+    ///   - maxBlobSize: Optional cap on the total announced blob size in bytes,
+    ///     checked at the 8-byte size header before any content chunks are read
+    ///     (matching `fetch`'s `maxSize` check). Defaults to `UInt64.max`.
     ///   - maxSize: Optional additional cap on the returned slice length in bytes.
     ///     Defaults to `UInt64.max` (bounded by `length`).
     ///   - timeout: Optional timeout for this single range request. `nil` means no timeout.
@@ -79,7 +82,8 @@ public final class IrohConnection: Sendable {
     ///     requested slice. Runs on a background thread and must return quickly.
     /// - Returns: Verified bytes for the requested slice and total blob size.
     /// - Throws: `IrohError.notFound` if the remote does not have the blob,
-    ///           `IrohError.sizeLimitExceeded(size)` if the effective slice exceeds `maxSize`,
+    ///           `IrohError.sizeLimitExceeded(size)` if the announced blob size
+    ///             exceeds `maxBlobSize` or the effective slice exceeds `maxSize`,
     ///           `IrohError.timeout` if `timeout` elapses,
     ///           `IrohError.connectionClosed` if this connection is or gets closed,
     ///           `IrohError.nodeClosed` if the owning node is or gets closed,
@@ -89,6 +93,7 @@ public final class IrohConnection: Sendable {
         hash: String,
         offset: UInt64,
         length: UInt64,
+        maxBlobSize: UInt64 = .max,
         maxSize: UInt64 = .max,
         timeout: Duration? = nil,
         progress: (@Sendable (_ downloaded: UInt64, _ total: UInt64) -> Void)? = nil
@@ -149,6 +154,7 @@ public final class IrohConnection: Sendable {
                         hashPtr,
                         offset,
                         length,
+                        maxBlobSize,
                         maxSize,
                         timeoutMs,
                         token.pointer,
@@ -166,6 +172,7 @@ public final class IrohConnection: Sendable {
     public func fetchRange(
         hash: String,
         range: Range<UInt64>,
+        maxBlobSize: UInt64 = .max,
         maxSize: UInt64 = .max,
         timeout: Duration? = nil,
         progress: (@Sendable (_ downloaded: UInt64, _ total: UInt64) -> Void)? = nil
@@ -174,6 +181,7 @@ public final class IrohConnection: Sendable {
             hash: hash,
             offset: range.lowerBound,
             length: range.upperBound - range.lowerBound,
+            maxBlobSize: maxBlobSize,
             maxSize: maxSize,
             timeout: timeout,
             progress: progress

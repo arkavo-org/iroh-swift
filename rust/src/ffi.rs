@@ -1610,8 +1610,11 @@ pub unsafe extern "C" fn iroh_connect_to_node(
 /// `GetRequest`, verifying every chunk against `hash_hex` (BLAKE3 / bao-tree).
 /// Does not close `conn_handle` and does not write to the local store.
 ///
-/// `max_size` of `u64::MAX` means no extra limit beyond `length`; `timeout_ms`
-/// of 0 means no timeout.
+/// `max_blob_size` of `u64::MAX` means no limit on total blob size; when smaller
+/// than the announced blob size, the fetch fails at the size header with
+/// `SizeLimitExceeded(blob_size)` before reading any content chunks.
+/// `max_size` of `u64::MAX` means no extra limit on the returned slice beyond
+/// `length`; `timeout_ms` of 0 means no timeout.
 ///
 /// Returns immediately; the transfer runs on the node's runtime and can be
 /// cancelled with `iroh_cancel_token_cancel(cancel_token)`.
@@ -1628,6 +1631,7 @@ pub unsafe extern "C" fn iroh_connection_fetch_range(
     hash_hex: *const c_char,
     offset: u64,
     length: u64,
+    max_blob_size: u64,
     max_size: u64,
     timeout_ms: u64,
     cancel_token: *const IrohCancelToken,
@@ -1691,6 +1695,7 @@ pub unsafe extern "C" fn iroh_connection_fetch_range(
                     hash,
                     offset,
                     length,
+                    max_blob_size,
                     max_size,
                     timeout_ms,
                     &token,
@@ -4397,6 +4402,7 @@ mod tests {
                     offset,
                     length,
                     u64::MAX,
+                    u64::MAX,
                     0,
                     std::ptr::null(),
                     IrohFetchRangeCallback {
@@ -4450,6 +4456,7 @@ mod tests {
                 hash_cstr.as_ptr(),
                 0,
                 16,
+                u64::MAX,
                 u64::MAX,
                 0,
                 std::ptr::null(),

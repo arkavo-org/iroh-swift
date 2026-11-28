@@ -239,6 +239,7 @@ extension IrohNode {
         directAddrs: [String] = [],
         offset: UInt64,
         length: UInt64,
+        maxBlobSize: UInt64 = .max,
         maxSize: UInt64 = .max,
         timeout: Duration? = nil,
         progress: (@Sendable (_ downloaded: UInt64, _ total: UInt64) -> Void)? = nil
@@ -274,6 +275,7 @@ extension IrohNode {
             hash: hash,
             offset: offset,
             length: length,
+            maxBlobSize: maxBlobSize,
             maxSize: maxSize,
             timeout: remaining,
             progress: progress
@@ -288,6 +290,7 @@ extension IrohNode {
         relayUrl: String? = nil,
         directAddrs: [String] = [],
         range: Range<UInt64>,
+        maxBlobSize: UInt64 = .max,
         maxSize: UInt64 = .max,
         timeout: Duration? = nil,
         progress: (@Sendable (_ downloaded: UInt64, _ total: UInt64) -> Void)? = nil
@@ -299,6 +302,7 @@ extension IrohNode {
             directAddrs: directAddrs,
             offset: range.lowerBound,
             length: range.upperBound - range.lowerBound,
+            maxBlobSize: maxBlobSize,
             maxSize: maxSize,
             timeout: timeout,
             progress: progress
