@@ -28,6 +28,8 @@ public enum IrohError: Error, Sendable {
     case timeout
     /// Node has been closed.
     case nodeClosed
+    /// Reusable QUIC connection has been closed (locally or by the peer).
+    case connectionClosed
     /// Failed to close the node.
     case closeFailed(String)
     // MARK: - Blob Errors
@@ -77,6 +79,8 @@ extension IrohError: LocalizedError {
             return "Operation timed out"
         case .nodeClosed:
             return "Node has been closed"
+        case .connectionClosed:
+            return "Connection has been closed"
         case .closeFailed(let msg):
             return "Failed to close node: \(msg)"
         case .blobTagFailed(let msg):

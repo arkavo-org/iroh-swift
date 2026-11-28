@@ -7,6 +7,7 @@ use crate::resolve::{
     RemoteTarget,
 };
 use anyhow::{Context, Result};
+use bao_tree::ChunkRanges;
 use bao_tree::io::BaoContentItem;
 use iroh::address_lookup::AddrFilter;
 use iroh::address_lookup::memory::MemoryLookup;
@@ -16,7 +17,7 @@ use iroh_blobs::api::blobs::BlobStatus;
 use iroh_blobs::get::fsm::{
     AtBlobHeaderNextError, BlobContentNext, ConnectedNext, DecodeError, EndBlobNext,
 };
-use iroh_blobs::protocol::{ERR_INTERNAL, ERR_PERMISSION, GetRequest, PushRequest};
+use iroh_blobs::protocol::{ChunkRangesExt, ERR_INTERNAL, ERR_PERMISSION, GetRequest, PushRequest};
 use iroh_blobs::provider::events::{EventMask, EventSender, RequestMode};
 use iroh_blobs::{ALPN as BLOBS_ALPN, BlobsProtocol, Hash, store::fs::FsStore, ticket::BlobTicket};
 use iroh_mainline_address_lookup::DhtAddressLookup;
@@ -971,6 +972,8 @@ pub enum OperationError {
     NodeShutDown,
     /// The caller's time limit elapsed.
     TimedOut,
+    /// The reusable QUIC connection was closed locally or by the peer.
+    ConnectionClosed,
     /// Anything else: bad arguments, connection, protocol, verification or I/O.
     Failed(anyhow::Error),
 }
@@ -991,8 +994,139 @@ impl std::fmt::Display for OperationError {
             OperationError::Cancelled => write!(f, "operation cancelled"),
             OperationError::NodeShutDown => write!(f, "node shut down"),
             OperationError::TimedOut => write!(f, "operation timed out"),
+            OperationError::ConnectionClosed => write!(f, "connection closed"),
             OperationError::Failed(e) => write!(f, "{e:#}"),
         }
+    }
+}
+
+/// Verified bytes and total blob size returned by a ranged `GetRequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobRange {
+    /// Verified bytes for `[offset, min(offset + length, blob_size))`.
+    /// Empty when `length == 0` or `offset >= blob_size`.
+    pub bytes: Vec<u8>,
+    /// Cryptographically verified total size of the blob in bytes.
+    pub blob_size: u64,
+}
+
+/// A reusable QUIC connection to one remote node on the iroh-blobs ALPN.
+///
+/// Multiple verified ranged or whole-blob requests can run sequentially or
+/// concurrently over the same connection without repeating DNS resolution or
+/// the QUIC handshake. Safe to hold and drop even after the parent `IrohNode`
+/// has been shut down.
+pub struct IrohConnection {
+    conn: Connection,
+    runtime: tokio::runtime::Handle,
+    shutdown: CancellationToken,
+    closed: CancellationToken,
+}
+
+impl IrohConnection {
+    /// The underlying QUIC connection (cheap to clone).
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Handle to the owning node's Tokio runtime.
+    pub fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.runtime
+    }
+
+    /// Whether the owning `IrohNode` has started shutting down.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown.is_cancelled()
+    }
+
+    /// Token cancelled when the owning `IrohNode` shuts down.
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    /// Token cancelled when [`Self::close`] is called.
+    pub fn closed_token(&self) -> CancellationToken {
+        self.closed.clone()
+    }
+
+    /// Whether this connection is closed locally, by the remote peer / QUIC
+    /// idle timeout, or because the owning node shut down.
+    pub fn is_closed(&self) -> bool {
+        self.closed.is_cancelled()
+            || self.shutdown.is_cancelled()
+            || self.conn.close_reason().is_some()
+    }
+
+    /// Proactively close the QUIC connection and abort any in-flight operations
+    /// on it with [`OperationError::ConnectionClosed`]. Idempotent and thread-safe.
+    pub fn close(&self) {
+        self.closed.cancel();
+        self.conn.close(VarInt::from_u32(0), b"closed");
+    }
+}
+
+impl Drop for IrohConnection {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Run `fut` on a reusable connection until it completes, `cancel` fires,
+/// `closed` fires (connection closed locally), or `shutdown` fires (node shut down).
+pub async fn run_cancellable_on_connection<T>(
+    fut: impl std::future::Future<Output = Result<T, OperationError>>,
+    cancel: &CancellationToken,
+    closed: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<T, OperationError> {
+    let result = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Err(OperationError::NodeShutDown),
+        _ = closed.cancelled() => Err(OperationError::ConnectionClosed),
+        _ = cancel.cancelled() => Err(OperationError::Cancelled),
+        r = fut => r,
+    };
+    match result {
+        Err(OperationError::Cancelled) if shutdown.is_cancelled() => {
+            Err(OperationError::NodeShutDown)
+        }
+        Err(OperationError::Cancelled) if closed.is_cancelled() => {
+            Err(OperationError::ConnectionClosed)
+        }
+        other => other,
+    }
+}
+
+/// Resolve `target` and open a reusable QUIC connection to it on `BLOBS_ALPN`.
+///
+/// `timeout_ms == 0` means no timeout.
+pub async fn connect_to_node(
+    endpoint: &Endpoint,
+    resolver: &HostResolver,
+    target: RemoteTarget,
+    timeout_ms: u64,
+    runtime: tokio::runtime::Handle,
+    shutdown: CancellationToken,
+) -> Result<IrohConnection, OperationError> {
+    let work = async {
+        let remote = resolver.resolve_target(target).await?;
+        let conn = endpoint
+            .connect(remote, BLOBS_ALPN)
+            .await
+            .context("Failed to connect to remote node")?;
+        Ok::<_, OperationError>(IrohConnection {
+            conn,
+            runtime,
+            shutdown,
+            closed: CancellationToken::new(),
+        })
+    };
+    if timeout_ms == 0 {
+        work.await
+    } else {
+        tokio::time::timeout(Duration::from_millis(timeout_ms), work)
+            .await
+            .map_err(|_| OperationError::TimedOut)?
     }
 }
 
@@ -1102,6 +1236,237 @@ fn decode_error(e: DecodeError) -> OperationError {
         other => OperationError::Failed(
             anyhow::Error::new(other).context("Failed while receiving blob from remote node"),
         ),
+    }
+}
+
+/// Fetch the raw blob `hash` from one remote node straight into `destination`
+/// over an existing reusable QUIC connection (`conn`).
+///
+/// Does not close `conn` and does not add the blob to the local store.
+pub async fn fetch_to_path_on(
+    conn: &Connection,
+    hash: Hash,
+    destination: &Path,
+    max_size: u64,
+    cancel: &CancellationToken,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<u64, OperationError> {
+    let temp_path = temp_path_for(destination)?;
+    fetch_on_connection(
+        conn,
+        hash,
+        destination,
+        &temp_path,
+        max_size,
+        cancel,
+        &mut on_progress,
+    )
+    .await
+    .map_err(|err| match err {
+        OperationError::Failed(_) if conn.close_reason().is_some() => {
+            OperationError::ConnectionClosed
+        }
+        other => other,
+    })
+}
+
+/// Fetch a verified byte range `[offset, offset + length)` of raw blob `hash`
+/// over an existing reusable QUIC connection (`conn`).
+///
+/// Opens a fresh bidirectional QUIC stream on `conn` and sends a ranged
+/// `GetRequest` (`ChunkRanges::bytes(offset..offset + length)`, or
+/// `ChunkRanges::last_chunk()` when `length == 0` so the blob's existence and
+/// `blob_size` are still cryptographically verified). Every received chunk
+/// group is verified against `hash` (BLAKE3 / bao-tree) as it arrives, and the
+/// exact requested byte slice `[offset, min(offset + length, blob_size))` is
+/// returned alongside the verified total `blob_size`.
+///
+/// Does not close `conn` on success or on per-stream errors (`NotFound`,
+/// `SizeLimitExceeded`, `Cancelled`, `TimedOut`) so callers can keep reusing
+/// the same QUIC connection. If `conn` itself was closed by the remote peer or
+/// idle timeout, returns [`OperationError::ConnectionClosed`].
+///
+/// `max_size == u64::MAX` means no extra limit beyond `length`; `timeout_ms == 0`
+/// means no timeout.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_byte_range_on(
+    conn: &Connection,
+    hash: Hash,
+    offset: u64,
+    length: u64,
+    max_size: u64,
+    timeout_ms: u64,
+    cancel: &CancellationToken,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<BlobRange, OperationError> {
+    let req_end = offset.checked_add(length).ok_or_else(|| {
+        anyhow::anyhow!("Byte range offset ({offset}) + length ({length}) overflows u64")
+    })?;
+
+    if conn.close_reason().is_some() {
+        return Err(OperationError::ConnectionClosed);
+    }
+
+    let work = async {
+        use iroh_blobs::get::fsm;
+
+        let chunk_ranges = if length == 0 {
+            ChunkRanges::last_chunk()
+        } else {
+            ChunkRanges::bytes(offset..req_end)
+        };
+        let request = GetRequest::blob_ranges(hash, chunk_ranges);
+
+        let connected = fsm::start(conn.clone(), request, Default::default())
+            .next()
+            .await
+            .map_err(|e| {
+                if conn.close_reason().is_some() {
+                    OperationError::ConnectionClosed
+                } else {
+                    OperationError::Failed(
+                        anyhow::Error::new(e).context("Failed to open stream to remote node"),
+                    )
+                }
+            })?;
+        let ConnectedNext::StartRoot(root) = connected.next().await.map_err(|e| {
+            if conn.close_reason().is_some() {
+                OperationError::ConnectionClosed
+            } else {
+                OperationError::Failed(
+                    anyhow::Error::new(e).context("Failed to send ranged request to remote node"),
+                )
+            }
+        })?
+        else {
+            return Err(
+                anyhow::anyhow!("Unexpected response shape for a ranged blob request").into(),
+            );
+        };
+
+        // Size header arrives before any content leaves; enforce limits before buffering.
+        let (mut content, blob_size) = root.next().next().await.map_err(|e| {
+            let mapped = header_error(e);
+            match mapped {
+                OperationError::Failed(_) if conn.close_reason().is_some() => {
+                    OperationError::ConnectionClosed
+                }
+                other => other,
+            }
+        })?;
+
+        let effective_start = offset.min(blob_size);
+        let effective_end = req_end.min(blob_size);
+        let expected_len_u64 = effective_end.saturating_sub(effective_start);
+        if expected_len_u64 > max_size {
+            return Err(OperationError::SizeLimitExceeded(expected_len_u64));
+        }
+        let expected_len = usize::try_from(expected_len_u64)
+            .map_err(|_| OperationError::SizeLimitExceeded(expected_len_u64))?;
+
+        // Cap initial reservation so a peer announcing a large size and disconnecting
+        // immediately cannot force an upfront allocation.
+        let mut buf = Vec::with_capacity(expected_len.min(64 * 1024));
+
+        on_progress(0, expected_len_u64);
+        let mut next_offset = effective_start;
+        let mut reported: u64 = 0;
+
+        // Always drain the bao-tree FSM to Done even when `expected_len == 0` so
+        // the root hash and announced `blob_size` are cryptographically verified.
+        let end = loop {
+            match content.next().await {
+                BlobContentNext::More((next, item)) => {
+                    content = next;
+                    match item.map_err(|e| {
+                        let is_hash_mismatch = matches!(
+                            e,
+                            DecodeError::ParentHashMismatch { .. }
+                                | DecodeError::LeafHashMismatch { .. }
+                        );
+                        let mapped = decode_error(e);
+                        match mapped {
+                            OperationError::Failed(_)
+                                if !is_hash_mismatch && conn.close_reason().is_some() =>
+                            {
+                                OperationError::ConnectionClosed
+                            }
+                            other => other,
+                        }
+                    })? {
+                        BaoContentItem::Parent(_) => {}
+                        BaoContentItem::Leaf(leaf) => {
+                            let leaf_start = leaf.offset;
+                            let leaf_end = leaf_start.saturating_add(leaf.data.len() as u64);
+                            if leaf_end > blob_size {
+                                return Err(anyhow::anyhow!(
+                                    "Remote sent data past the announced size ({leaf_end} > {blob_size})"
+                                )
+                                .into());
+                            }
+                            if effective_start < effective_end {
+                                let copy_start = leaf_start.max(effective_start);
+                                let copy_end = leaf_end.min(effective_end);
+                                if copy_start < copy_end {
+                                    if copy_start != next_offset {
+                                        return Err(anyhow::anyhow!(
+                                            "Unexpected non-sequential blob leaf offset {copy_start} (expected {next_offset})"
+                                        )
+                                        .into());
+                                    }
+                                    let rel_start = (copy_start - leaf_start) as usize;
+                                    let rel_end = (copy_end - leaf_start) as usize;
+                                    buf.extend_from_slice(&leaf.data[rel_start..rel_end]);
+                                    next_offset = copy_end;
+
+                                    let downloaded = next_offset - effective_start;
+                                    if downloaded == expected_len_u64
+                                        || downloaded - reported >= FETCH_PROGRESS_STEP
+                                    {
+                                        on_progress(downloaded, expected_len_u64);
+                                        reported = downloaded;
+                                    }
+                                }
+                            }
+                            if cancel.is_cancelled() {
+                                return Err(OperationError::Cancelled);
+                            }
+                        }
+                    }
+                }
+                BlobContentNext::Done(end) => break end,
+            }
+        };
+
+        if next_offset != effective_end || buf.len() != expected_len {
+            let got = next_offset.saturating_sub(effective_start);
+            return Err(anyhow::anyhow!(
+                "Remote finished after {got} of {expected_len_u64} requested bytes"
+            )
+            .into());
+        }
+
+        // Cleanly read the stream FIN so the reusable connection stays quiet.
+        if let EndBlobNext::Closing(closing) = end.next() {
+            let _ = closing.next().await;
+        }
+
+        if reported != expected_len_u64 {
+            on_progress(expected_len_u64, expected_len_u64);
+        }
+
+        Ok(BlobRange {
+            bytes: buf,
+            blob_size,
+        })
+    };
+
+    if timeout_ms == 0 {
+        work.await
+    } else {
+        tokio::time::timeout(Duration::from_millis(timeout_ms), work)
+            .await
+            .map_err(|_| OperationError::TimedOut)?
     }
 }
 
@@ -2711,5 +3076,415 @@ mod tests {
         );
         assert!(matches!(res, Err(OperationError::Cancelled)));
         assert!(!sub.exists());
+    }
+
+    fn connect_local(client: &IrohNode, server: &IrohNode) -> IrohConnection {
+        let target =
+            RemoteTarget::parse(&server.endpoint_id(), None, &direct_addrs(server)).unwrap();
+        client
+            .runtime()
+            .block_on(connect_to_node(
+                client.endpoint(),
+                client.host_resolver(),
+                target,
+                0,
+                client.runtime().handle().clone(),
+                client.shutdown_token(),
+            ))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_get_byte_range_on_reuses_connection_and_verifies_slices() {
+        let (dir_a, dir_b) = (tempdir().unwrap(), tempdir().unwrap());
+        let server = local_node(&dir_a, true);
+        let client = local_node(&dir_b, false);
+
+        // > 3 chunk groups (16 KiB each) + non-aligned tail.
+        let data = test_bytes(200_000 + 37);
+        let blob_size = data.len() as u64;
+        let hash = server
+            .runtime()
+            .block_on(async { server.store().add_slice(&data).await })
+            .unwrap()
+            .hash;
+
+        let empty_hash = server
+            .runtime()
+            .block_on(async { server.store().add_slice([]).await })
+            .unwrap()
+            .hash;
+
+        let conn = connect_local(&client, &server);
+        let stable_id = conn.connection().stable_id();
+        let cancel = CancellationToken::new();
+
+        let cases: &[(u64, u64)] = &[
+            (0, 1),                    // first byte
+            (7, 500),                  // unaligned inside first chunk
+            (1020, 10),                // crosses 1 KiB BLAKE3 chunk boundary
+            (16_380, 100),             // crosses 16 KiB bao chunk-group boundary
+            (10_000, 100_000),         // spans many chunk groups
+            (blob_size - 37, 37),      // exact tail to EOF
+            (blob_size - 50, 500),     // straddles EOF
+            (blob_size, 100),          // starts at EOF
+            (blob_size + 50_000, 100), // strictly past EOF
+            (0, 0),                    // zero-length probe at 0
+            (500, 0),                  // zero-length probe mid-blob
+            (0, blob_size),            // full blob
+        ];
+
+        for &(offset, length) in cases {
+            let mut progress = Vec::new();
+            let got = client
+                .runtime()
+                .block_on(get_byte_range_on(
+                    conn.connection(),
+                    hash,
+                    offset,
+                    length,
+                    u64::MAX,
+                    0,
+                    &cancel,
+                    |d, t| progress.push((d, t)),
+                ))
+                .unwrap_or_else(|e| panic!("range ({offset}, {length}) failed: {e}"));
+
+            let start = (offset.min(blob_size)) as usize;
+            let end = (offset.saturating_add(length).min(blob_size)) as usize;
+            let expected = &data[start..end];
+            assert_eq!(got.blob_size, blob_size, "range ({offset}, {length})");
+            assert_eq!(got.bytes, expected, "range ({offset}, {length})");
+
+            let exp_len = expected.len() as u64;
+            assert_eq!(progress.first(), Some(&(0, exp_len)));
+            assert_eq!(progress.last(), Some(&(exp_len, exp_len)));
+            assert!(progress.windows(2).all(|w| w[0].0 <= w[1].0));
+        }
+
+        // Empty blob on the same connection.
+        for &(offset, length) in &[(0, 0), (0, 100), (50, 10)] {
+            let got = client
+                .runtime()
+                .block_on(get_byte_range_on(
+                    conn.connection(),
+                    empty_hash,
+                    offset,
+                    length,
+                    u64::MAX,
+                    0,
+                    &cancel,
+                    |_, _| {},
+                ))
+                .unwrap();
+            assert_eq!(got.blob_size, 0);
+            assert!(got.bytes.is_empty());
+        }
+
+        // Same QUIC connection stayed open; nothing was stored in client's FsStore.
+        assert_eq!(conn.connection().stable_id(), stable_id);
+        assert!(!conn.is_closed());
+        assert!(!client.runtime().block_on(client.store().has(hash)).unwrap());
+
+        conn.close();
+        assert!(conn.is_closed());
+        client.shutdown().unwrap();
+        server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn test_get_byte_range_on_concurrent_streams_on_same_connection() {
+        let (dir_a, dir_b) = (tempdir().unwrap(), tempdir().unwrap());
+        let server = local_node(&dir_a, true);
+        let client = local_node(&dir_b, false);
+
+        let blob_a = Arc::new(test_bytes(256 * 1024 + 19));
+        let blob_b = Arc::new(test_bytes(128 * 1024 + 77));
+        let hash_a = server
+            .runtime()
+            .block_on(async { server.store().add_slice(blob_a.as_slice()).await })
+            .unwrap()
+            .hash;
+        let hash_b = server
+            .runtime()
+            .block_on(async { server.store().add_slice(blob_b.as_slice()).await })
+            .unwrap()
+            .hash;
+
+        let conn = connect_local(&client, &server);
+        client.runtime().block_on(async {
+            let mut tasks = tokio::task::JoinSet::new();
+            for i in 0..16u64 {
+                let c = conn.connection().clone();
+                let (hash, expected_blob) = if i % 2 == 0 {
+                    (hash_a, Arc::clone(&blob_a))
+                } else {
+                    (hash_b, Arc::clone(&blob_b))
+                };
+                let offset = i * 4_099;
+                let length = 12_345;
+                tasks.spawn(async move {
+                    let cancel = CancellationToken::new();
+                    let range = get_byte_range_on(
+                        &c,
+                        hash,
+                        offset,
+                        length,
+                        u64::MAX,
+                        0,
+                        &cancel,
+                        |_, _| {},
+                    )
+                    .await
+                    .unwrap();
+                    let total = expected_blob.len() as u64;
+                    let start = offset.min(total) as usize;
+                    let end = (offset + length).min(total) as usize;
+                    assert_eq!(range.blob_size, total);
+                    assert_eq!(range.bytes, &expected_blob[start..end]);
+                });
+            }
+            while let Some(res) = tasks.join_next().await {
+                res.unwrap();
+            }
+        });
+
+        assert!(!conn.is_closed());
+        conn.close();
+        client.shutdown().unwrap();
+        server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn test_get_byte_range_on_stream_errors_keep_connection_reusable() {
+        let (dir_a, dir_b) = (tempdir().unwrap(), tempdir().unwrap());
+        let server = local_node(&dir_a, true);
+        let client = local_node(&dir_b, false);
+
+        let data = test_bytes(64 * 1024);
+        let hash = server
+            .runtime()
+            .block_on(async { server.store().add_slice(&data).await })
+            .unwrap()
+            .hash;
+        let missing = Hash::new(b"missing blob");
+
+        let conn = connect_local(&client, &server);
+        let cancel = CancellationToken::new();
+
+        // 1. Unknown hash -> NotFound.
+        let err = client
+            .runtime()
+            .block_on(get_byte_range_on(
+                conn.connection(),
+                missing,
+                0,
+                100,
+                u64::MAX,
+                0,
+                &cancel,
+                |_, _| {},
+            ))
+            .unwrap_err();
+        assert!(matches!(err, OperationError::NotFound), "got {err:?}");
+        assert!(!conn.is_closed());
+
+        // 2. Effective range larger than max_size -> SizeLimitExceeded.
+        let err = client
+            .runtime()
+            .block_on(get_byte_range_on(
+                conn.connection(),
+                hash,
+                100,
+                10_000,
+                5_000,
+                0,
+                &cancel,
+                |_, _| {},
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(err, OperationError::SizeLimitExceeded(10_000)),
+            "got {err:?}"
+        );
+        assert!(!conn.is_closed());
+
+        // 3. Overflowing offset + length -> Failed.
+        let err = client
+            .runtime()
+            .block_on(get_byte_range_on(
+                conn.connection(),
+                hash,
+                u64::MAX - 10,
+                20,
+                u64::MAX,
+                0,
+                &cancel,
+                |_, _| {},
+            ))
+            .unwrap_err();
+        assert!(matches!(err, OperationError::Failed(_)), "got {err:?}");
+        assert!(!conn.is_closed());
+
+        // 4. Pre-cancelled stream -> Cancelled.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = client
+            .runtime()
+            .block_on(run_cancellable_on_connection(
+                get_byte_range_on(
+                    conn.connection(),
+                    hash,
+                    0,
+                    1024,
+                    u64::MAX,
+                    0,
+                    &cancelled,
+                    |_, _| {},
+                ),
+                &cancelled,
+                &conn.closed_token(),
+                &conn.shutdown_token(),
+            ))
+            .unwrap_err();
+        assert!(matches!(err, OperationError::Cancelled), "got {err:?}");
+        assert!(!conn.is_closed());
+
+        // Connection is still healthy and serves a valid range request.
+        let ok = client
+            .runtime()
+            .block_on(get_byte_range_on(
+                conn.connection(),
+                hash,
+                4096,
+                2048,
+                u64::MAX,
+                0,
+                &cancel,
+                |_, _| {},
+            ))
+            .unwrap();
+        assert_eq!(ok.blob_size, data.len() as u64);
+        assert_eq!(ok.bytes, &data[4096..6144]);
+
+        conn.close();
+        client.shutdown().unwrap();
+        server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn test_connection_close_peer_close_and_fetch_to_path_on() {
+        let (dir_a, dir_b, out) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+        let server = local_node(&dir_a, true);
+        let client = local_node(&dir_b, false);
+
+        let data1 = test_bytes(40_000);
+        let data2 = test_bytes(25_000);
+        let hash1 = server
+            .runtime()
+            .block_on(async { server.store().add_slice(&data1).await })
+            .unwrap()
+            .hash;
+        let hash2 = server
+            .runtime()
+            .block_on(async { server.store().add_slice(&data2).await })
+            .unwrap()
+            .hash;
+
+        // Interleave whole-blob file downloads and ranged reads on one connection.
+        let conn = connect_local(&client, &server);
+        let cancel = CancellationToken::new();
+        let path1 = out.path().join("blob1.bin");
+        let path2 = out.path().join("blob2.bin");
+
+        let size1 = client
+            .runtime()
+            .block_on(fetch_to_path_on(
+                conn.connection(),
+                hash1,
+                &path1,
+                u64::MAX,
+                &cancel,
+                |_, _| {},
+            ))
+            .unwrap();
+        assert_eq!(size1, data1.len() as u64);
+        assert_eq!(std::fs::read(&path1).unwrap(), data1);
+
+        let range = client
+            .runtime()
+            .block_on(get_byte_range_on(
+                conn.connection(),
+                hash2,
+                1000,
+                500,
+                u64::MAX,
+                0,
+                &cancel,
+                |_, _| {},
+            ))
+            .unwrap();
+        assert_eq!(range.bytes, &data2[1000..1500]);
+
+        let size2 = client
+            .runtime()
+            .block_on(fetch_to_path_on(
+                conn.connection(),
+                hash2,
+                &path2,
+                u64::MAX,
+                &cancel,
+                |_, _| {},
+            ))
+            .unwrap();
+        assert_eq!(size2, data2.len() as u64);
+        assert_eq!(std::fs::read(&path2).unwrap(), data2);
+
+        // Local close -> ConnectionClosed.
+        conn.close();
+        assert!(conn.is_closed());
+        let err = client
+            .runtime()
+            .block_on(get_byte_range_on(
+                conn.connection(),
+                hash1,
+                0,
+                10,
+                u64::MAX,
+                0,
+                &cancel,
+                |_, _| {},
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(err, OperationError::ConnectionClosed),
+            "got {err:?}"
+        );
+
+        // Peer shutdown -> ConnectionClosed on another connection.
+        let conn2 = connect_local(&client, &server);
+        server.shutdown().unwrap();
+        let err = client
+            .runtime()
+            .block_on(get_byte_range_on(
+                conn2.connection(),
+                hash1,
+                0,
+                10,
+                u64::MAX,
+                0,
+                &cancel,
+                |_, _| {},
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(err, OperationError::ConnectionClosed),
+            "got {err:?}"
+        );
+        assert!(conn2.is_closed());
+
+        // Shut down client BEFORE dropping conn2 to verify Drop is runtime-independent.
+        client.shutdown().unwrap();
+        drop(conn2);
     }
 }
