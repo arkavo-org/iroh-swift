@@ -5,7 +5,7 @@ import Foundation
 let version = "0.9.0"
 
 // Checksum is updated by release automation
-let checksum = "62ddc586f07456f20de7af705f39d59d821bd3b7e37cd17225d3707b02379c1f"
+let checksum = "1ab9492f408555ca01a39b67717854e70771d5a098acad40bc1bc675167747bd"
 
 // Check if using local development mode
 // Set IROH_LOCAL_DEV=1 environment variable to use local XCFramework
