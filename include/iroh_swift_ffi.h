@@ -975,6 +975,7 @@ void iroh_connection_fetch_range(const struct IrohConnectionHandle *connHandle,
  *
  * Same verification, atomic temp-file rename, and `max_size` enforcement as
  * `iroh_fetch_from_node`, without opening or closing the QUIC connection.
+ * `timeout_ms` of 0 means no timeout.
  *
  * # Safety
  * - `conn_handle` must be a valid connection handle from `iroh_connect_to_node`
@@ -987,8 +988,20 @@ void iroh_connection_fetch_to_path(const struct IrohConnectionHandle *connHandle
                                    const char *hashHex,
                                    const char *destinationPath,
                                    uint64_t maxSize,
+                                   uint64_t timeoutMs,
                                    const struct IrohCancelToken *cancelToken,
                                    struct IrohFetchCallback callback);
+
+/**
+ * Get the QUIC-authenticated remote endpoint ID of a reusable connection as
+ * 64 lowercase hex characters. Returns null if `conn_handle` is null.
+ *
+ * The caller must free the result with `iroh_string_free`.
+ *
+ * # Safety
+ * - `conn_handle` must be a live pointer from `iroh_connect_to_node` (or null)
+ */
+char *iroh_connection_remote_id(const struct IrohConnectionHandle *connHandle);
 
 /**
  * Whether the reusable QUIC connection is closed (locally, by the peer / idle

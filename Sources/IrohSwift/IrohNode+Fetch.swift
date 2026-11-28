@@ -222,7 +222,6 @@ extension IrohNode {
 
         return IrohConnection(
             node: self,
-            remoteNodeId: nodeId.lowercased(),
             pointer: connPointer.pointer
         )
     }
@@ -333,7 +332,7 @@ func fetchError(code: IrohOperationErrorCode, size: UInt64, message: String) -> 
 }
 
 /// Context for fetch callbacks: the continuation and the optional progress handler.
-final class FetchContext: @unchecked Sendable {
+final class FetchContext: Sendable {
     let continuation: CheckedContinuation<UInt64, Error>
     let progress: (@Sendable (UInt64, UInt64) -> Void)?
 

@@ -1721,6 +1721,7 @@ pub unsafe extern "C" fn iroh_connection_fetch_range(
 ///
 /// Same verification, atomic temp-file rename, and `max_size` enforcement as
 /// `iroh_fetch_from_node`, without opening or closing the QUIC connection.
+/// `timeout_ms` of 0 means no timeout.
 ///
 /// # Safety
 /// - `conn_handle` must be a valid connection handle from `iroh_connect_to_node`
@@ -1734,6 +1735,7 @@ pub unsafe extern "C" fn iroh_connection_fetch_to_path(
     hash_hex: *const c_char,
     destination_path: *const c_char,
     max_size: u64,
+    timeout_ms: u64,
     cancel_token: *const IrohCancelToken,
     callback: IrohFetchCallback,
 ) {
@@ -1794,6 +1796,7 @@ pub unsafe extern "C" fn iroh_connection_fetch_to_path(
                     hash,
                     &destination,
                     max_size,
+                    timeout_ms,
                     &token,
                     |downloaded, total| completion.progress(downloaded, total),
                 ),
@@ -1815,6 +1818,26 @@ pub unsafe extern "C" fn iroh_connection_fetch_to_path(
             }
         });
     });
+}
+
+/// Get the QUIC-authenticated remote endpoint ID of a reusable connection as
+/// 64 lowercase hex characters. Returns null if `conn_handle` is null.
+///
+/// The caller must free the result with `iroh_string_free`.
+///
+/// # Safety
+/// - `conn_handle` must be a live pointer from `iroh_connect_to_node` (or null)
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn iroh_connection_remote_id(
+    conn_handle: *const IrohConnectionHandle,
+) -> *mut c_char {
+    ffi_catch_or("iroh_connection_remote_id", std::ptr::null_mut(), || {
+        if conn_handle.is_null() {
+            return std::ptr::null_mut();
+        }
+        let conn = unsafe { &*(conn_handle as *const crate::node::IrohConnection) };
+        c_string(conn.remote_node_id())
+    })
 }
 
 /// Whether the reusable QUIC connection is closed (locally, by the peer / idle
@@ -4255,8 +4278,8 @@ mod tests {
         }
 
         assert!(
-            exports.len() >= 38,
-            "expected at least 38 extern \"C\" exports, found {}: {exports:?}",
+            exports.len() >= 39,
+            "expected at least 39 extern \"C\" exports, found {}: {exports:?}",
             exports.len()
         );
     }
@@ -4330,6 +4353,17 @@ mod tests {
             .unwrap()
             .unwrap() as *mut IrohConnectionHandle;
         assert!(!unsafe { iroh_connection_is_closed(conn_handle) });
+
+        // Authenticated remote endpoint ID matches server's endpoint ID.
+        let remote_id_ptr = unsafe { iroh_connection_remote_id(conn_handle) };
+        assert!(!remote_id_ptr.is_null());
+        let remote_id = unsafe { CStr::from_ptr(remote_id_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { iroh_string_free(remote_id_ptr) };
+        assert_eq!(remote_id, server.endpoint_id());
+        assert!(unsafe { iroh_connection_remote_id(std::ptr::null()) }.is_null());
 
         // Fetch two ranges on the same connection handle.
         type RangeResult = Result<(Vec<u8>, u64), (IrohOperationErrorCode, u64)>;
@@ -4436,6 +4470,38 @@ mod tests {
             iroh_connection_close(conn_handle);
             iroh_connection_destroy(conn_handle);
         }
+
+        // Also verify `iroh_node_destroy` followed by `iroh_connection_destroy` is safe.
+        let dir_client2 = tempfile::tempdir().unwrap();
+        let client2 = Box::into_raw(Box::new(
+            IrohNode::new(dir_client2.path().to_path_buf(), false, None, false, false).unwrap(),
+        )) as *mut IrohNodeHandle;
+        let (conn2_tx, conn2_rx) = mpsc::channel::<Result<usize, IrohOperationErrorCode>>();
+        unsafe {
+            iroh_connect_to_node(
+                client2,
+                server_id_cstr.as_ptr(),
+                std::ptr::null(),
+                addr_ptrs.as_ptr(),
+                addr_ptrs.len(),
+                0,
+                std::ptr::null(),
+                IrohConnectCallback {
+                    userdata: Box::into_raw(Box::new(conn2_tx)) as *mut c_void,
+                    on_success: on_conn_ok,
+                    on_failure: on_conn_err,
+                },
+            );
+        }
+        let conn2_handle = conn2_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap() as *mut IrohConnectionHandle;
+        iroh_node_destroy(client2);
+        unsafe {
+            iroh_connection_destroy(conn2_handle);
+        }
+
         server.shutdown().unwrap();
     }
 }

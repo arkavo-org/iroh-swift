@@ -9,28 +9,30 @@ import IrohSwiftFFI
 /// without repeating hostname resolution or the QUIC handshake.
 ///
 /// Every request opens its own QUIC bidirectional stream and verifies every
-/// received chunk against the blob's BLAKE3 hash (bao-tree) as it arrives.
-/// Per-stream errors (such as `IrohError.notFound`, `IrohError.timeout`,
-/// `IrohError.sizeLimitExceeded`, or `CancellationError`) leave the connection
-/// open and reusable.
+/// received chunk (and the blob's total size) against the blob's BLAKE3 hash
+/// (bao-tree) as it arrives. Per-stream errors (such as `IrohError.notFound`,
+/// `IrohError.timeout`, `IrohError.sizeLimitExceeded`, or `CancellationError`)
+/// leave the connection open and reusable.
+///
+/// Connection reuse caveats:
+/// - An idle QUIC connection can be closed by the peer or QUIC idle timeout;
+///   callers pooling connections should check `isClosed` (or handle
+///   `IrohError.connectionClosed`) and reconnect when needed.
+/// - Opening more concurrent streams than the peer's QUIC stream concurrency
+///   limit queues in stream open, and that wait counts against each request's
+///   `timeout`.
 ///
 /// Call `close()` when finished to close the QUIC connection promptly; any
 /// connection still open when deallocated is closed automatically.
 public final class IrohConnection: Sendable {
-    /// The pinned remote node ID (64 lowercase hex characters).
+    /// The QUIC-authenticated remote endpoint ID (64 lowercase hex characters).
     public let remoteNodeId: String
 
-    /// Retains the owning `IrohNode` so dropping the node reference while a
-    /// connection is still in use does not trigger `IrohNode.deinit` early.
-    /// Explicit `IrohNode.close()` still shuts down the node and causes
-    /// operations on this connection to throw `IrohError.nodeClosed`.
-    private let node: IrohNode
     private let handle: ConnectionHandleBox
 
-    init(node: IrohNode, remoteNodeId: String, pointer: UnsafeMutablePointer<IrohConnectionHandle>) {
-        self.node = node
-        self.remoteNodeId = remoteNodeId
-        self.handle = ConnectionHandleBox(pointer: pointer)
+    init(node: IrohNode, pointer: UnsafeMutablePointer<IrohConnectionHandle>) {
+        self.remoteNodeId = takeFFIString(iroh_connection_remote_id(pointer))
+        self.handle = ConnectionHandleBox(node: node, pointer: pointer)
     }
 
     /// Whether this connection is closed locally, by the remote peer / QUIC
@@ -198,13 +200,25 @@ public final class IrohConnection: Sendable {
     /// Same BLAKE3 verification, atomic sibling temp-file rename, and `maxSize`
     /// enforcement as `IrohNode.fetch(hash:fromNode:...)`, without opening or
     /// closing the QUIC connection.
+    ///
+    /// - Parameters:
+    ///   - hash: The blob's BLAKE3 hash, 64 hex characters.
+    ///   - destination: File URL to write the blob to. Its directory must exist.
+    ///   - maxSize: Largest blob size, in bytes, to accept.
+    ///   - timeout: Optional timeout for this transfer. `nil` means no timeout.
+    ///   - progress: Called with cumulative `(downloaded, total)` byte counts.
     public func fetch(
         hash: String,
         to destination: URL,
         maxSize: UInt64,
+        timeout: Duration? = nil,
         progress: (@Sendable (_ downloaded: UInt64, _ total: UInt64) -> Void)? = nil
     ) async throws -> UInt64 {
         try Task.checkCancellation()
+        let options = OperationOptions(timeout: timeout)
+        if options.isImmediatelyExpired {
+            throw IrohError.timeout
+        }
         guard destination.isFileURL else {
             throw IrohError.fetchFailed("destination must be a file URL: \(destination)")
         }
@@ -212,6 +226,7 @@ public final class IrohConnection: Sendable {
         let token = CancelTokenBox()
         let destinationPath = destination.standardizedFileURL.path
         let handle = self.handle
+        let timeoutMs = options.timeoutMs
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt64, Error>) in
@@ -257,6 +272,7 @@ public final class IrohConnection: Sendable {
                             hashPtr,
                             destinationPtr,
                             maxSize,
+                            timeoutMs,
                             token.pointer,
                             callback
                         )
@@ -269,12 +285,14 @@ public final class IrohConnection: Sendable {
     }
 }
 
-/// Owns an `IrohConnectionHandle` and frees it only when every Swift reference
-/// (including in-flight async calls) has finished.
+/// Owns an `IrohConnectionHandle` and retains the parent `IrohNode` so
+/// `iroh_connection_destroy` always runs in `deinit` before `node` is released.
 private final class ConnectionHandleBox: @unchecked Sendable {
+    private let node: IrohNode
     let pointer: UnsafeMutablePointer<IrohConnectionHandle>
 
-    init(pointer: UnsafeMutablePointer<IrohConnectionHandle>) {
+    init(node: IrohNode, pointer: UnsafeMutablePointer<IrohConnectionHandle>) {
+        self.node = node
         self.pointer = pointer
     }
 
@@ -284,7 +302,7 @@ private final class ConnectionHandleBox: @unchecked Sendable {
 }
 
 /// Context for ranged fetch callbacks: the continuation and optional progress handler.
-private final class FetchRangeContext: @unchecked Sendable {
+private final class FetchRangeContext: Sendable {
     let continuation: CheckedContinuation<BlobRange, Error>
     let progress: (@Sendable (UInt64, UInt64) -> Void)?
 

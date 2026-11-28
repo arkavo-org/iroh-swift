@@ -191,8 +191,18 @@ struct FetchRangeTests {
         #expect(zip(entries, entries.dropFirst()).allSatisfy { $0.0 <= $1.0 })
         #expect(entries.allSatisfy { $0.1 == length })
 
-        // Whole-blob download to disk over the exact same connection.
+        // Whole-blob download to disk over the exact same connection, including timeout check.
         let destination = out.appendingPathComponent("full.bin")
+        let expiredFetchErr = await #expect(throws: IrohError.self) {
+            try await conn.fetch(
+                hash: hash,
+                to: destination,
+                maxSize: UInt64(data.count),
+                timeout: .zero
+            )
+        }
+        #expect(expiredFetchErr?.isTimeout == true)
+
         let written = try await conn.fetch(hash: hash, to: destination, maxSize: UInt64(data.count))
         #expect(written == UInt64(data.count))
         #expect(try Data(contentsOf: destination) == data)
@@ -312,13 +322,11 @@ struct FetchRangeTests {
         let serverID = try await server.node.endpointID()
         let addrs = try await server.node.info().directAddrs
 
-        // One-shot fetchRange with both overloads (including host:port direct address).
-        let v4Addr = try #require(addrs.first { !$0.hasPrefix("[") })
-        let v4Port = try #require(v4Addr.split(separator: ":").last)
+        // One-shot fetchRange with both overloads (literal direct addresses, offline-safe).
         let r1 = try await client.node.fetchRange(
             hash: hash,
             fromNode: serverID,
-            directAddrs: ["localhost:\(v4Port)"],
+            directAddrs: addrs,
             offset: 1_000,
             length: 2_500
         )

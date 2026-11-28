@@ -1029,6 +1029,11 @@ impl IrohConnection {
         &self.conn
     }
 
+    /// The QUIC-authenticated remote endpoint ID (64 lowercase hex characters).
+    pub fn remote_node_id(&self) -> String {
+        self.conn.remote_id().to_string()
+    }
+
     /// Handle to the owning node's Tokio runtime.
     pub fn runtime(&self) -> &tokio::runtime::Handle {
         &self.runtime
@@ -1087,10 +1092,12 @@ pub async fn run_cancellable_on_connection<T>(
         r = fut => r,
     };
     match result {
-        Err(OperationError::Cancelled) if shutdown.is_cancelled() => {
-            Err(OperationError::NodeShutDown)
-        }
-        Err(OperationError::Cancelled) if closed.is_cancelled() => {
+        Err(
+            OperationError::Cancelled
+            | OperationError::ConnectionClosed
+            | OperationError::Failed(_),
+        ) if shutdown.is_cancelled() => Err(OperationError::NodeShutDown),
+        Err(OperationError::Cancelled | OperationError::Failed(_)) if closed.is_cancelled() => {
             Err(OperationError::ConnectionClosed)
         }
         other => other,
@@ -1239,47 +1246,89 @@ fn decode_error(e: DecodeError) -> OperationError {
     }
 }
 
+/// Map a failure to read the size header on a reusable connection, mapping
+/// peer-closed transport errors to `ConnectionClosed` while preserving
+/// `NotFound` and `ERR_PERMISSION`.
+fn header_error_on_connection(conn: &Connection, e: AtBlobHeaderNextError) -> OperationError {
+    let is_permission = matches!(
+        &e,
+        AtBlobHeaderNextError::Read { source, .. }
+            if source
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<ReadError>())
+                .is_some_and(|re| matches!(re, ReadError::Reset(code) if *code == ERR_PERMISSION))
+    );
+    let mapped = header_error(e);
+    match mapped {
+        OperationError::Failed(_) if !is_permission && conn.close_reason().is_some() => {
+            OperationError::ConnectionClosed
+        }
+        other => other,
+    }
+}
+
+/// Map a failure while streaming verified content on a reusable connection,
+/// preserving hash-mismatch verification errors and `NotFound`.
+fn decode_error_on_connection(conn: &Connection, e: DecodeError) -> OperationError {
+    let is_hash_mismatch = matches!(
+        e,
+        DecodeError::ParentHashMismatch { .. } | DecodeError::LeafHashMismatch { .. }
+    );
+    let mapped = decode_error(e);
+    match mapped {
+        OperationError::Failed(_) if !is_hash_mismatch && conn.close_reason().is_some() => {
+            OperationError::ConnectionClosed
+        }
+        other => other,
+    }
+}
+
 /// Fetch the raw blob `hash` from one remote node straight into `destination`
 /// over an existing reusable QUIC connection (`conn`).
 ///
-/// Does not close `conn` and does not add the blob to the local store.
+/// `timeout_ms == 0` means no timeout. Does not close `conn` and does not add
+/// the blob to the local store.
 pub async fn fetch_to_path_on(
     conn: &Connection,
     hash: Hash,
     destination: &Path,
     max_size: u64,
+    timeout_ms: u64,
     cancel: &CancellationToken,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<u64, OperationError> {
     let temp_path = temp_path_for(destination)?;
-    fetch_on_connection(
+    if conn.close_reason().is_some() {
+        return Err(OperationError::ConnectionClosed);
+    }
+    let work = fetch_on_connection(
         conn,
         hash,
         destination,
         &temp_path,
         max_size,
+        true,
         cancel,
         &mut on_progress,
-    )
-    .await
-    .map_err(|err| match err {
-        OperationError::Failed(_) if conn.close_reason().is_some() => {
-            OperationError::ConnectionClosed
-        }
-        other => other,
-    })
+    );
+    if timeout_ms == 0 {
+        work.await
+    } else {
+        tokio::time::timeout(Duration::from_millis(timeout_ms), work)
+            .await
+            .map_err(|_| OperationError::TimedOut)?
+    }
 }
 
 /// Fetch a verified byte range `[offset, offset + length)` of raw blob `hash`
 /// over an existing reusable QUIC connection (`conn`).
 ///
 /// Opens a fresh bidirectional QUIC stream on `conn` and sends a ranged
-/// `GetRequest` (`ChunkRanges::bytes(offset..offset + length)`, or
-/// `ChunkRanges::last_chunk()` when `length == 0` so the blob's existence and
-/// `blob_size` are still cryptographically verified). Every received chunk
-/// group is verified against `hash` (BLAKE3 / bao-tree) as it arrives, and the
-/// exact requested byte slice `[offset, min(offset + length, blob_size))` is
-/// returned alongside the verified total `blob_size`.
+/// `GetRequest` (`ChunkRanges::bytes(offset..offset + length) | ChunkRanges::last_chunk()`,
+/// or `ChunkRanges::last_chunk()` when `length == 0`) so that both every
+/// requested byte and the total `blob_size` are cryptographically verified
+/// against `hash` (BLAKE3 / bao-tree). Returns the exact requested byte slice
+/// `[offset, min(offset + length, blob_size))` alongside the verified `blob_size`.
 ///
 /// Does not close `conn` on success or on per-stream errors (`NotFound`,
 /// `SizeLimitExceeded`, `Cancelled`, `TimedOut`) so callers can keep reusing
@@ -1310,10 +1359,12 @@ pub async fn get_byte_range_on(
     let work = async {
         use iroh_blobs::get::fsm;
 
+        // Always include the last chunk so bao-tree cryptographically authenticates
+        // `blob_size` against `hash` even for mid-blob ranges that do not reach EOF.
         let chunk_ranges = if length == 0 {
             ChunkRanges::last_chunk()
         } else {
-            ChunkRanges::bytes(offset..req_end)
+            ChunkRanges::bytes(offset..req_end) | ChunkRanges::last_chunk()
         };
         let request = GetRequest::blob_ranges(hash, chunk_ranges);
 
@@ -1345,15 +1396,11 @@ pub async fn get_byte_range_on(
         };
 
         // Size header arrives before any content leaves; enforce limits before buffering.
-        let (mut content, blob_size) = root.next().next().await.map_err(|e| {
-            let mapped = header_error(e);
-            match mapped {
-                OperationError::Failed(_) if conn.close_reason().is_some() => {
-                    OperationError::ConnectionClosed
-                }
-                other => other,
-            }
-        })?;
+        let (mut content, blob_size) = root
+            .next()
+            .next()
+            .await
+            .map_err(|e| header_error_on_connection(conn, e))?;
 
         let effective_start = offset.min(blob_size);
         let effective_end = req_end.min(blob_size);
@@ -1372,28 +1419,13 @@ pub async fn get_byte_range_on(
         let mut next_offset = effective_start;
         let mut reported: u64 = 0;
 
-        // Always drain the bao-tree FSM to Done even when `expected_len == 0` so
-        // the root hash and announced `blob_size` are cryptographically verified.
+        // Always drain the bao-tree FSM to Done (including the trailing `last_chunk()`
+        // proof) so both the requested bytes and `blob_size` are verified against `hash`.
         let end = loop {
             match content.next().await {
                 BlobContentNext::More((next, item)) => {
                     content = next;
-                    match item.map_err(|e| {
-                        let is_hash_mismatch = matches!(
-                            e,
-                            DecodeError::ParentHashMismatch { .. }
-                                | DecodeError::LeafHashMismatch { .. }
-                        );
-                        let mapped = decode_error(e);
-                        match mapped {
-                            OperationError::Failed(_)
-                                if !is_hash_mismatch && conn.close_reason().is_some() =>
-                            {
-                                OperationError::ConnectionClosed
-                            }
-                            other => other,
-                        }
-                    })? {
+                    match item.map_err(|e| decode_error_on_connection(conn, e))? {
                         BaoContentItem::Parent(_) => {}
                         BaoContentItem::Leaf(leaf) => {
                             let leaf_start = leaf.offset;
@@ -1508,6 +1540,7 @@ pub async fn fetch_to_path(
         destination,
         &temp_path,
         max_size,
+        false,
         cancel,
         &mut on_progress,
     )
@@ -1518,12 +1551,14 @@ pub async fn fetch_to_path(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_on_connection(
     conn: &Connection,
     hash: Hash,
     destination: &Path,
     temp_path: &Path,
     max_size: u64,
+    reusable_conn: bool,
     cancel: &CancellationToken,
     on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<u64, OperationError> {
@@ -1532,17 +1567,36 @@ async fn fetch_on_connection(
     let connected = fsm::start(conn.clone(), GetRequest::blob(hash), Default::default())
         .next()
         .await
-        .context("Failed to open stream to remote node")?;
-    let ConnectedNext::StartRoot(root) = connected
-        .next()
-        .await
-        .context("Failed to send request to remote node")?
+        .map_err(|e| {
+            if reusable_conn && conn.close_reason().is_some() {
+                OperationError::ConnectionClosed
+            } else {
+                OperationError::Failed(
+                    anyhow::Error::new(e).context("Failed to open stream to remote node"),
+                )
+            }
+        })?;
+    let ConnectedNext::StartRoot(root) = connected.next().await.map_err(|e| {
+        if reusable_conn && conn.close_reason().is_some() {
+            OperationError::ConnectionClosed
+        } else {
+            OperationError::Failed(
+                anyhow::Error::new(e).context("Failed to send request to remote node"),
+            )
+        }
+    })?
     else {
         return Err(anyhow::anyhow!("Unexpected response shape for a single-blob request").into());
     };
 
     // The size header comes before any content: enforce the limit here.
-    let (mut content, size) = root.next().next().await.map_err(header_error)?;
+    let (mut content, size) = root.next().next().await.map_err(|e| {
+        if reusable_conn {
+            header_error_on_connection(conn, e)
+        } else {
+            header_error(e)
+        }
+    })?;
     if size > max_size {
         return Err(OperationError::SizeLimitExceeded(size));
     }
@@ -1567,7 +1621,13 @@ async fn fetch_on_connection(
         match content.next().await {
             BlobContentNext::More((next, item)) => {
                 content = next;
-                match item.map_err(decode_error)? {
+                match item.map_err(|e| {
+                    if reusable_conn {
+                        decode_error_on_connection(conn, e)
+                    } else {
+                        decode_error(e)
+                    }
+                })? {
                     BaoContentItem::Parent(_) => {}
                     BaoContentItem::Leaf(leaf) => {
                         let len = leaf.data.len() as u64;
@@ -3404,6 +3464,7 @@ mod tests {
                 hash1,
                 &path1,
                 u64::MAX,
+                0,
                 &cancel,
                 |_, _| {},
             ))
@@ -3433,6 +3494,7 @@ mod tests {
                 hash2,
                 &path2,
                 u64::MAX,
+                0,
                 &cancel,
                 |_, _| {},
             ))
@@ -3486,5 +3548,89 @@ mod tests {
         // Shut down client BEFORE dropping conn2 to verify Drop is runtime-independent.
         client.shutdown().unwrap();
         drop(conn2);
+    }
+
+    /// Regression test: a malicious provider that serves a valid proof for a
+    /// mid-blob range (e.g. `0..1`) while forging the announced size header
+    /// (e.g. `200_037 -> 200_038`, same chunk tree shape) must be rejected
+    /// because `get_byte_range_on` always includes `ChunkRanges::last_chunk()`.
+    #[test]
+    fn test_get_byte_range_on_rejects_forged_blob_size_header() {
+        let dir_client = tempdir().unwrap();
+        let client = local_node(&dir_client, false);
+
+        let data = test_bytes(200_037);
+        let actual_size = data.len() as u64;
+        let forged_size = actual_size + 1; // Same 196-chunk tree shape, forged +1 byte size.
+        let outboard = bao_tree::io::outboard::PostOrderMemOutboard::create(
+            &data,
+            bao_tree::BlockSize::from_chunk_log(4),
+        )
+        .flip();
+        let hash = Hash::from(outboard.root);
+
+        // Encode the exact ranges `get_byte_range_on(0, 1)` requests (`bytes(0..1) | last_chunk()`),
+        // prepend the forged 8-byte little-endian size header (+1 byte), and append 1 forged byte
+        // so the stream matches the claimed length and fails cryptographic leaf-hash verification.
+        let ranges = ChunkRanges::bytes(0..1) | ChunkRanges::last_chunk();
+        let mut forged_wire = Vec::new();
+        forged_wire.extend_from_slice(&forged_size.to_le_bytes());
+        bao_tree::io::sync::encode_ranges_validated(
+            &data[..],
+            &outboard,
+            &ranges,
+            &mut forged_wire,
+        )
+        .unwrap();
+        forged_wire.push(0);
+
+        let (err, client_err_msg) = client.runtime().block_on(async {
+            let fake_server = Endpoint::builder(presets::N0)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![BLOBS_ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap();
+            let server_addr = fake_server.addr();
+
+            let server_task = tokio::spawn(async move {
+                let incoming = fake_server.accept().await.unwrap();
+                let conn = incoming.await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let _ = recv.read_to_end(64 * 1024).await;
+                send.write_all(&forged_wire).await.unwrap();
+                send.finish().unwrap();
+                let _ = send.stopped().await;
+                fake_server.close().await;
+            });
+
+            let conn = client
+                .endpoint()
+                .connect(server_addr, BLOBS_ALPN)
+                .await
+                .unwrap();
+            let cancel = CancellationToken::new();
+            let res = get_byte_range_on(&conn, hash, 0, 1, u64::MAX, 0, &cancel, |_, _| {}).await;
+            conn.close(VarInt::from_u32(0), b"done");
+            let _ = server_task.await;
+            match res {
+                Ok(r) => panic!("expected forged size to fail verification, got {r:?}"),
+                Err(e) => {
+                    let msg = e.to_string();
+                    (e, msg)
+                }
+            }
+        });
+
+        assert!(
+            matches!(err, OperationError::Failed(_)),
+            "expected Failed verification error, got {err:?}"
+        );
+        assert!(
+            client_err_msg.contains("Blob verification failed"),
+            "expected hash verification error, got: {client_err_msg}"
+        );
+
+        client.shutdown().unwrap();
     }
 }
