@@ -2,7 +2,7 @@
 import PackageDescription
 import Foundation
 
-let version = "0.8.2"
+let version = "0.9.0"
 
 // Checksum is updated by release automation
 let checksum = "62ddc586f07456f20de7af705f39d59d821bd3b7e37cd17225d3707b02379c1f"
