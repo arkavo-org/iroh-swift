@@ -138,10 +138,185 @@ extension IrohNode {
             token.cancel()
         }
     }
+
+    /// Open a reusable QUIC connection to one specific node on the iroh-blobs ALPN.
+    ///
+    /// Resolves `directAddrs` (literal `IP:port`, `[ipv6]:port`, or `host:port`
+    /// via DoH then system DNS) and connects to `nodeId` once. Use the returned
+    /// `IrohConnection` to issue sequential or concurrent verified ranged reads
+    /// (`fetchRange(...)`) and whole-blob downloads (`fetch(hash:to:...)`) over
+    /// the same QUIC connection without repeating DNS or the handshake.
+    ///
+    /// - Parameters:
+    ///   - nodeId: The endpoint id of the remote node, 64 hex characters.
+    ///   - relayUrl: Optional relay URL of the remote node.
+    ///   - directAddrs: Optional direct addresses (`"ip:port"`, `"[ipv6]:port"`,
+    ///     or `"host:port"`).
+    ///   - options: Operation options (only `timeout` applies to connecting).
+    /// - Returns: A live `IrohConnection`. Call `close()` when done.
+    /// - Throws: `IrohError.timeout` if `options.timeout` elapses,
+    ///           `CancellationError` if the task was cancelled,
+    ///           `IrohError.nodeClosed` if this node is or gets closed,
+    ///           `IrohError.fetchFailed` for invalid arguments, DNS, or QUIC errors.
+    public func connect(
+        toNode nodeId: String,
+        relayUrl: String? = nil,
+        directAddrs: [String] = [],
+        options: OperationOptions = .default
+    ) async throws -> IrohConnection {
+        try ensureNotClosed()
+        try Task.checkCancellation()
+        if options.isImmediatelyExpired {
+            throw IrohError.timeout
+        }
+
+        let token = CancelTokenBox()
+        let handle = self.handle
+        let timeoutMs = options.timeoutMs
+
+        let connPointer: ConnectionPointerBox = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ConnectionPointerBox, Error>) in
+                let userdata = Unmanaged.passRetained(
+                    ContinuationBox<ConnectionPointerBox>(continuation)
+                ).toOpaque()
+
+                let callback = IrohConnectCallback(
+                    userdata: userdata,
+                    on_success: { userdata, connPtr in
+                        let box = Unmanaged<ContinuationBox<ConnectionPointerBox>>
+                            .fromOpaque(userdata!)
+                            .takeRetainedValue()
+                        box.continuation.resume(returning: ConnectionPointerBox(pointer: connPtr!))
+                    },
+                    on_failure: { userdata, code, errorPtr in
+                        let box = Unmanaged<ContinuationBox<ConnectionPointerBox>>
+                            .fromOpaque(userdata!)
+                            .takeRetainedValue()
+                        let message = takeFFIString(errorPtr)
+                        box.continuation.resume(
+                            throwing: fetchError(code: code, size: 0, message: message)
+                        )
+                    }
+                )
+
+                nodeId.withCString { nodeIdPtr in
+                    withOptionalCString(relayUrl) { relayPtr in
+                        withCStringArray(directAddrs) { addrs, count in
+                            iroh_connect_to_node(
+                                handle.pointer,
+                                nodeIdPtr,
+                                relayPtr,
+                                addrs,
+                                UInt(count),
+                                timeoutMs,
+                                token.pointer,
+                                callback
+                            )
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            token.cancel()
+        }
+
+        return IrohConnection(
+            node: self,
+            pointer: connPointer.pointer
+        )
+    }
+
+    /// One-shot convenience to fetch a verified byte range `[offset, offset + length)`
+    /// of raw blob `hash` from `nodeId`.
+    ///
+    /// Opens a QUIC connection, performs one ranged verified `GetRequest`, and
+    /// closes the connection. For multiple range reads against the same node,
+    /// prefer `connect(toNode:...)` and reuse the `IrohConnection`.
+    public func fetchRange(
+        hash: String,
+        fromNode nodeId: String,
+        relayUrl: String? = nil,
+        directAddrs: [String] = [],
+        offset: UInt64,
+        length: UInt64,
+        maxBlobSize: UInt64 = .max,
+        maxSize: UInt64 = .max,
+        timeout: Duration? = nil,
+        progress: (@Sendable (_ downloaded: UInt64, _ total: UInt64) -> Void)? = nil
+    ) async throws -> BlobRange {
+        try ensureNotClosed()
+        try Task.checkCancellation()
+        let options = OperationOptions(timeout: timeout)
+        if options.isImmediatelyExpired {
+            throw IrohError.timeout
+        }
+        let started = ContinuousClock.now
+        let connection = try await connect(
+            toNode: nodeId,
+            relayUrl: relayUrl,
+            directAddrs: directAddrs,
+            options: options
+        )
+        defer { connection.close() }
+
+        let remaining: Duration?
+        if let timeout {
+            let elapsed = ContinuousClock.now - started
+            let rem = timeout - elapsed
+            if rem <= .zero {
+                throw IrohError.timeout
+            }
+            remaining = rem
+        } else {
+            remaining = nil
+        }
+
+        return try await connection.fetchRange(
+            hash: hash,
+            offset: offset,
+            length: length,
+            maxBlobSize: maxBlobSize,
+            maxSize: maxSize,
+            timeout: remaining,
+            progress: progress
+        )
+    }
+
+    /// One-shot convenience to fetch a verified half-open byte range `range`
+    /// (`start..<end`) of raw blob `hash` from `nodeId`.
+    public func fetchRange(
+        hash: String,
+        fromNode nodeId: String,
+        relayUrl: String? = nil,
+        directAddrs: [String] = [],
+        range: Range<UInt64>,
+        maxBlobSize: UInt64 = .max,
+        maxSize: UInt64 = .max,
+        timeout: Duration? = nil,
+        progress: (@Sendable (_ downloaded: UInt64, _ total: UInt64) -> Void)? = nil
+    ) async throws -> BlobRange {
+        try await fetchRange(
+            hash: hash,
+            fromNode: nodeId,
+            relayUrl: relayUrl,
+            directAddrs: directAddrs,
+            offset: range.lowerBound,
+            length: range.upperBound - range.lowerBound,
+            maxBlobSize: maxBlobSize,
+            maxSize: maxSize,
+            timeout: timeout,
+            progress: progress
+        )
+    }
 }
 
-/// Map a fetch failure from the FFI to the Swift error a caller sees.
-private func fetchError(code: IrohOperationErrorCode, size: UInt64, message: String) -> Error {
+/// Sendable box for transferring a newly created connection handle across a continuation.
+private struct ConnectionPointerBox: @unchecked Sendable {
+    let pointer: UnsafeMutablePointer<IrohConnectionHandle>
+}
+
+/// Map a fetch or connection failure from the FFI to the Swift error a caller sees.
+func fetchError(code: IrohOperationErrorCode, size: UInt64, message: String) -> Error {
     switch code {
     case IrohOperationErrorCode_NotFound:
         return IrohError.notFound
@@ -151,13 +326,17 @@ private func fetchError(code: IrohOperationErrorCode, size: UInt64, message: Str
         return CancellationError()
     case IrohOperationErrorCode_NodeShutDown:
         return IrohError.nodeClosed
+    case IrohOperationErrorCode_TimedOut:
+        return IrohError.timeout
+    case IrohOperationErrorCode_ConnectionClosed:
+        return IrohError.connectionClosed
     default:
         return IrohError.fetchFailed(message)
     }
 }
 
 /// Context for fetch callbacks: the continuation and the optional progress handler.
-private final class FetchContext: @unchecked Sendable {
+final class FetchContext: Sendable {
     let continuation: CheckedContinuation<UInt64, Error>
     let progress: (@Sendable (UInt64, UInt64) -> Void)?
 

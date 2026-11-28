@@ -59,6 +59,10 @@ typedef enum IrohOperationErrorCode {
      * The operation's time limit (`timeout_ms`) elapsed.
      */
     IrohOperationErrorCode_TimedOut = 5,
+    /**
+     * The reusable QUIC connection was closed locally or by the remote peer.
+     */
+    IrohOperationErrorCode_ConnectionClosed = 6,
 } IrohOperationErrorCode;
 
 /**
@@ -378,6 +382,71 @@ typedef struct IrohFetchCallback {
                        uint64_t size,
                        const char *error);
 } IrohFetchCallback;
+
+/**
+ * Opaque handle to a reusable QUIC connection to one remote node on the
+ * iroh-blobs ALPN.
+ *
+ * Created by `iroh_connect_to_node`. Safe to use from multiple threads
+ * concurrently for ranged and whole-blob fetches. Close proactively with
+ * `iroh_connection_close` (idempotent, does not free the handle) and free
+ * with `iroh_connection_destroy` once no call references the handle.
+ */
+typedef struct IrohConnectionHandle {
+    uint8_t _private[0];
+} IrohConnectionHandle;
+
+/**
+ * Callback for `iroh_connect_to_node`.
+ *
+ * Exactly one of `on_success` / `on_failure` is called, once.
+ */
+typedef struct IrohConnectCallback {
+    /**
+     * Opaque pointer passed back to Swift.
+     */
+    void *userdata;
+    /**
+     * Called on success with the connection handle (caller must free with
+     * `iroh_connection_destroy`).
+     */
+    void (*on_success)(void *userdata, struct IrohConnectionHandle *handle);
+    /**
+     * Called on failure with structured error code and message (`iroh_string_free`).
+     */
+    void (*on_failure)(void *userdata, enum IrohOperationErrorCode code, const char *error);
+} IrohConnectCallback;
+
+/**
+ * Callback for ranged verified blob fetches (`iroh_connection_fetch_range`).
+ *
+ * Exactly one of `on_success` / `on_failure` is called, once. `on_progress`
+ * (nullable) is only called before that.
+ */
+typedef struct IrohFetchRangeCallback {
+    /**
+     * Opaque pointer passed back to Swift.
+     */
+    void *userdata;
+    /**
+     * Optional cumulative progress `(downloaded, total)` for the requested
+     * byte slice. Null to skip progress.
+     */
+    void (*on_progress)(void *userdata, uint64_t downloaded, uint64_t total);
+    /**
+     * Called on success with verified owned bytes (`iroh_bytes_free`) and the
+     * cryptographically verified total blob size in bytes.
+     */
+    void (*on_success)(void *userdata, struct IrohOwnedBytes bytes, uint64_t blob_size);
+    /**
+     * Called on failure. `size` carries the violating size for
+     * `SizeLimitExceeded`, else 0. `error` must be freed with `iroh_string_free`.
+     */
+    void (*on_failure)(void *userdata,
+                       enum IrohOperationErrorCode code,
+                       uint64_t size,
+                       const char *error);
+} IrohFetchRangeCallback;
 
 /**
  * Callback for `iroh_push_file_to_node`.
@@ -841,6 +910,133 @@ void iroh_fetch_from_node(const struct IrohNodeHandle *handle,
                           uint64_t maxSize,
                           const struct IrohCancelToken *cancelToken,
                           struct IrohFetchCallback callback);
+
+/**
+ * Open a reusable QUIC connection to one remote node on the iroh-blobs ALPN.
+ *
+ * Connects to `remote_node_id_hex` (64 hex) only, using `relay_url` and/or
+ * `direct_addrs` (`IP:port`, `[IPv6]:port` or `host:port`) as address hints.
+ * `timeout_ms` of 0 means no timeout.
+ *
+ * Returns immediately; hostname resolution and the QUIC handshake run on the
+ * node's runtime and can be cancelled with `iroh_cancel_token_cancel`.
+ *
+ * # Safety
+ * - `handle` must be a valid node handle that outlives the connect callback
+ * - `remote_node_id_hex` must be a valid null-terminated UTF-8 string
+ * - `relay_url` is nullable; if non-null must be a valid null-terminated UTF-8 string
+ * - `direct_addrs` is nullable; if non-null must point to `direct_addrs_len`
+ *   valid null-terminated UTF-8 strings
+ * - `cancel_token` is nullable; if non-null must come from `iroh_cancel_token_new`
+ * - `callback` must have valid function pointers
+ */
+void iroh_connect_to_node(const struct IrohNodeHandle *handle,
+                          const char *remoteNodeIdHex,
+                          const char *relayUrl,
+                          const char *const *directAddrs,
+                          uintptr_t directAddrsLen,
+                          uint64_t timeoutMs,
+                          const struct IrohCancelToken *cancelToken,
+                          struct IrohConnectCallback callback);
+
+/**
+ * Fetch a verified byte range `[offset, offset + length)` of raw blob
+ * `hash_hex` over an existing reusable QUIC connection (`conn_handle`).
+ *
+ * Opens a fresh bidirectional QUIC stream on `conn_handle` and sends a ranged
+ * `GetRequest`, verifying every chunk against `hash_hex` (BLAKE3 / bao-tree).
+ * Does not close `conn_handle` and does not write to the local store.
+ *
+ * `max_blob_size` of `u64::MAX` means no limit on total blob size; when smaller
+ * than the announced blob size, the fetch fails at the size header with
+ * `SizeLimitExceeded(blob_size)` before reading any content chunks.
+ * `max_size` of `u64::MAX` means no extra limit on the returned slice beyond
+ * `length`; `timeout_ms` of 0 means no timeout.
+ *
+ * Returns immediately; the transfer runs on the node's runtime and can be
+ * cancelled with `iroh_cancel_token_cancel(cancel_token)`.
+ *
+ * # Safety
+ * - `conn_handle` must be a valid connection handle from `iroh_connect_to_node`
+ *   that is not destroyed before this function returns
+ * - `hash_hex` must be a valid null-terminated UTF-8 string (64 hex characters)
+ * - `cancel_token` is nullable; if non-null must come from `iroh_cancel_token_new`
+ * - `callback` must have valid function pointers
+ */
+void iroh_connection_fetch_range(const struct IrohConnectionHandle *connHandle,
+                                 const char *hashHex,
+                                 uint64_t offset,
+                                 uint64_t length,
+                                 uint64_t maxBlobSize,
+                                 uint64_t maxSize,
+                                 uint64_t timeoutMs,
+                                 const struct IrohCancelToken *cancelToken,
+                                 struct IrohFetchRangeCallback callback);
+
+/**
+ * Fetch the whole raw blob `hash_hex` straight into `destination_path` over an
+ * existing reusable QUIC connection (`conn_handle`).
+ *
+ * Same verification, atomic temp-file rename, and `max_size` enforcement as
+ * `iroh_fetch_from_node`, without opening or closing the QUIC connection.
+ * `timeout_ms` of 0 means no timeout.
+ *
+ * # Safety
+ * - `conn_handle` must be a valid connection handle from `iroh_connect_to_node`
+ *   that is not destroyed before this function returns
+ * - `hash_hex` and `destination_path` must be valid null-terminated UTF-8 strings
+ * - `cancel_token` is nullable; if non-null must come from `iroh_cancel_token_new`
+ * - `callback` must have valid function pointers
+ */
+void iroh_connection_fetch_to_path(const struct IrohConnectionHandle *connHandle,
+                                   const char *hashHex,
+                                   const char *destinationPath,
+                                   uint64_t maxSize,
+                                   uint64_t timeoutMs,
+                                   const struct IrohCancelToken *cancelToken,
+                                   struct IrohFetchCallback callback);
+
+/**
+ * Get the QUIC-authenticated remote endpoint ID of a reusable connection as
+ * 64 lowercase hex characters. Returns null if `conn_handle` is null.
+ *
+ * The caller must free the result with `iroh_string_free`.
+ *
+ * # Safety
+ * - `conn_handle` must be a live pointer from `iroh_connect_to_node` (or null)
+ */
+char *iroh_connection_remote_id(const struct IrohConnectionHandle *connHandle);
+
+/**
+ * Whether the reusable QUIC connection is closed (locally, by the peer / idle
+ * timeout, or because its owning node shut down). Returns `true` if null.
+ *
+ * # Safety
+ * - `conn_handle` must be a live pointer from `iroh_connect_to_node` (or null)
+ */
+bool iroh_connection_is_closed(const struct IrohConnectionHandle *connHandle);
+
+/**
+ * Proactively close a reusable QUIC connection and abort any in-flight
+ * operations on it. Idempotent and thread-safe; does not free `conn_handle`
+ * (call `iroh_connection_destroy` once nothing references the handle).
+ *
+ * # Safety
+ * - `conn_handle` must be a live pointer from `iroh_connect_to_node` (or null)
+ */
+void iroh_connection_close(const struct IrohConnectionHandle *connHandle);
+
+/**
+ * Destroy a reusable QUIC connection handle and free its memory.
+ *
+ * Closes the underlying QUIC connection if not already closed. Safe to call
+ * even after the owning `IrohNode` has been closed or destroyed.
+ *
+ * # Safety
+ * - `conn_handle` must come from `iroh_connect_to_node` (or be null) and must
+ *   not be used by any thread during or after this call
+ */
+void iroh_connection_destroy(struct IrohConnectionHandle *connHandle);
 
 /**
  * Push the file at `file_path` to a remote node without loading it into memory.

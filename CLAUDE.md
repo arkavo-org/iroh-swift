@@ -55,6 +55,7 @@ Swift Layer (IrohSwift)           Rust FFI Layer                Iroh Libraries
 - Manual memory management at FFI boundary (`iroh_string_free()`, `iroh_bytes_free()`, `iroh_node_destroy()`)
 - Async FFI calls (`iroh_node_create_async`, `iroh_put_async`, `iroh_get_async`,
   `iroh_blob_tag_*_async`, `iroh_node_info_async`, `iroh_fetch_from_node`,
+  `iroh_connect_to_node`, `iroh_connection_fetch_range`, `iroh_connection_fetch_to_path`,
   `iroh_push_file_to_node`, `iroh_push_bytes_to_node`) spawn on the node runtime (or a
   background thread for create/close/destroy with inline fallback on thread exhaustion)
   and return at once so Swift's cooperative pool and the `IrohNode` actor are never
@@ -130,7 +131,7 @@ Swift Layer (IrohSwift)           Rust FFI Layer                Iroh Libraries
 - `rust/src/resolve.rs` - `host:port` parsing, `HostResolver` (DoH then system DNS)
 - `rust/src/node.rs` - Rust IrohNode managing Endpoint, FsStore, Router; `fetch_to_path`, `push_path`
 - `Sources/IrohSwift/IrohNode.swift` - Swift actor with async/await API
-- `Sources/IrohSwift/IrohNode+Fetch.swift`, `IrohNode+Push.swift`, `IrohNode+Identity.swift` - fetch-from-node, push, endpoint id / signing / BLAKE3
+- `Sources/IrohSwift/IrohNode+Fetch.swift`, `IrohConnection.swift`, `IrohNode+Push.swift`, `IrohNode+Identity.swift` - fetch-from-node, reusable QUIC connections & ranged verified fetches, push, endpoint id / signing / BLAKE3
 - `Sources/IrohSwift/FFISupport.swift` - `CancelTokenBox` and C-string helpers
 - `scripts/build-xcframework.sh` - Builds static libs for all platforms into XCFramework
 - `scripts/generate-third-party-licenses.sh` - Generates/checks `THIRD-PARTY-LICENSES.md` from `rust/Cargo.lock` via `cargo-about` (`rust/about.toml`, `rust/about.hbs`)

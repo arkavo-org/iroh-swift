@@ -85,3 +85,18 @@ public enum BlobFormat: UInt8, Sendable {
     /// Hash sequence (collection of blobs).
     case hashSeq = 1
 }
+
+/// Verified bytes and total blob size returned by a ranged `GetRequest`.
+public struct BlobRange: Sendable, Equatable {
+    /// Verified bytes for `[offset, min(offset + length, blobSize))`.
+    /// Empty when `length == 0` or `offset >= blobSize`.
+    public let data: Data
+    /// Cryptographically verified total size of the blob in bytes.
+    public let blobSize: UInt64
+
+    /// Create a blob range result.
+    public init(data: Data, blobSize: UInt64) {
+        self.data = data
+        self.blobSize = blobSize
+    }
+}

@@ -72,6 +72,18 @@ pub struct IrohNodeHandle {
     _private: [u8; 0],
 }
 
+/// Opaque handle to a reusable QUIC connection to one remote node on the
+/// iroh-blobs ALPN.
+///
+/// Created by `iroh_connect_to_node`. Safe to use from multiple threads
+/// concurrently for ranged and whole-blob fetches. Close proactively with
+/// `iroh_connection_close` (idempotent, does not free the handle) and free
+/// with `iroh_connection_destroy` once no call references the handle.
+#[repr(C)]
+pub struct IrohConnectionHandle {
+    _private: [u8; 0],
+}
+
 // ============================================================================
 // Blob Types
 // ============================================================================
@@ -1254,6 +1266,47 @@ pub enum IrohOperationErrorCode {
     NodeShutDown = 4,
     /// The operation's time limit (`timeout_ms`) elapsed.
     TimedOut = 5,
+    /// The reusable QUIC connection was closed locally or by the remote peer.
+    ConnectionClosed = 6,
+}
+
+/// Callback for `iroh_connect_to_node`.
+///
+/// Exactly one of `on_success` / `on_failure` is called, once.
+#[repr(C)]
+pub struct IrohConnectCallback {
+    /// Opaque pointer passed back to Swift.
+    pub userdata: *mut c_void,
+    /// Called on success with the connection handle (caller must free with
+    /// `iroh_connection_destroy`).
+    pub on_success: extern "C" fn(userdata: *mut c_void, handle: *mut IrohConnectionHandle),
+    /// Called on failure with structured error code and message (`iroh_string_free`).
+    pub on_failure:
+        extern "C" fn(userdata: *mut c_void, code: IrohOperationErrorCode, error: *const c_char),
+}
+
+/// Callback for ranged verified blob fetches (`iroh_connection_fetch_range`).
+///
+/// Exactly one of `on_success` / `on_failure` is called, once. `on_progress`
+/// (nullable) is only called before that.
+#[repr(C)]
+pub struct IrohFetchRangeCallback {
+    /// Opaque pointer passed back to Swift.
+    pub userdata: *mut c_void,
+    /// Optional cumulative progress `(downloaded, total)` for the requested
+    /// byte slice. Null to skip progress.
+    pub on_progress: Option<extern "C" fn(userdata: *mut c_void, downloaded: u64, total: u64)>,
+    /// Called on success with verified owned bytes (`iroh_bytes_free`) and the
+    /// cryptographically verified total blob size in bytes.
+    pub on_success: extern "C" fn(userdata: *mut c_void, bytes: IrohOwnedBytes, blob_size: u64),
+    /// Called on failure. `size` carries the violating size for
+    /// `SizeLimitExceeded`, else 0. `error` must be freed with `iroh_string_free`.
+    pub on_failure: extern "C" fn(
+        userdata: *mut c_void,
+        code: IrohOperationErrorCode,
+        size: u64,
+        error: *const c_char,
+    ),
 }
 
 /// Callback for `iroh_fetch_from_node`.
@@ -1443,6 +1496,403 @@ pub unsafe extern "C" fn iroh_fetch_from_node(
                 }
             }
         });
+    });
+}
+
+// ============================================================================
+// Reusable Connection & Ranged Verified Fetch Operations
+// ============================================================================
+
+/// Open a reusable QUIC connection to one remote node on the iroh-blobs ALPN.
+///
+/// Connects to `remote_node_id_hex` (64 hex) only, using `relay_url` and/or
+/// `direct_addrs` (`IP:port`, `[IPv6]:port` or `host:port`) as address hints.
+/// `timeout_ms` of 0 means no timeout.
+///
+/// Returns immediately; hostname resolution and the QUIC handshake run on the
+/// node's runtime and can be cancelled with `iroh_cancel_token_cancel`.
+///
+/// # Safety
+/// - `handle` must be a valid node handle that outlives the connect callback
+/// - `remote_node_id_hex` must be a valid null-terminated UTF-8 string
+/// - `relay_url` is nullable; if non-null must be a valid null-terminated UTF-8 string
+/// - `direct_addrs` is nullable; if non-null must point to `direct_addrs_len`
+///   valid null-terminated UTF-8 strings
+/// - `cancel_token` is nullable; if non-null must come from `iroh_cancel_token_new`
+/// - `callback` must have valid function pointers
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn iroh_connect_to_node(
+    handle: *const IrohNodeHandle,
+    remote_node_id_hex: *const c_char,
+    relay_url: *const c_char,
+    direct_addrs: *const *const c_char,
+    direct_addrs_len: usize,
+    timeout_ms: u64,
+    cancel_token: *const IrohCancelToken,
+    callback: IrohConnectCallback,
+) {
+    let completion = ConnectCompletion {
+        userdata: callback.userdata as usize,
+        on_success: callback.on_success,
+        on_failure: callback.on_failure,
+        done: false,
+    };
+
+    ffi_catch_completion("iroh_connect_to_node", completion, |slot| {
+        let parsed = (|| {
+            if handle.is_null() {
+                return Err("handle cannot be null".to_string());
+            }
+            let node_id = unsafe { required_str(remote_node_id_hex, "remote_node_id_hex") }?;
+            let relay = unsafe { optional_str(relay_url, "relay_url") }?;
+            let addrs = unsafe { str_array(direct_addrs, direct_addrs_len) }?;
+            crate::resolve::RemoteTarget::parse(node_id, relay, &addrs)
+                .map_err(|e| format!("{:#}", e))
+        })();
+
+        let target = match parsed {
+            Ok(target) => target,
+            Err(message) => {
+                slot.finish(|c| c.fail(IrohOperationErrorCode::Failed, message));
+                return;
+            }
+        };
+
+        let node = unsafe { &*(handle as *const IrohNode) };
+        if node.is_shutting_down() {
+            slot.finish(|c| c.fail(IrohOperationErrorCode::NodeShutDown, "node shut down"));
+            return;
+        }
+        let token = operation_token(cancel_token);
+        let endpoint = node.endpoint().clone();
+        let resolver = node.host_resolver().clone();
+        let runtime_handle = node.runtime().handle().clone();
+        let shutdown = node.shutdown_token();
+        let Some(completion) = slot.take() else {
+            return;
+        };
+        node.runtime().spawn(async move {
+            match CatchUnwindFuture(crate::node::run_cancellable(
+                crate::node::connect_to_node(
+                    &endpoint,
+                    &resolver,
+                    target,
+                    timeout_ms,
+                    runtime_handle,
+                    shutdown.clone(),
+                ),
+                &token,
+                &shutdown,
+            ))
+            .await
+            {
+                Ok(Ok(conn)) => {
+                    let conn_handle = Box::into_raw(Box::new(conn)) as *mut IrohConnectionHandle;
+                    completion.succeed(conn_handle);
+                }
+                Ok(Err(e)) => {
+                    let (code, _) = operation_error_code(&e);
+                    completion.fail(code, e.to_string());
+                }
+                Err(payload) => {
+                    log_panic("iroh_connect_to_node", payload);
+                    completion.fail_panic();
+                }
+            }
+        });
+    });
+}
+
+/// Fetch a verified byte range `[offset, offset + length)` of raw blob
+/// `hash_hex` over an existing reusable QUIC connection (`conn_handle`).
+///
+/// Opens a fresh bidirectional QUIC stream on `conn_handle` and sends a ranged
+/// `GetRequest`, verifying every chunk against `hash_hex` (BLAKE3 / bao-tree).
+/// Does not close `conn_handle` and does not write to the local store.
+///
+/// `max_blob_size` of `u64::MAX` means no limit on total blob size; when smaller
+/// than the announced blob size, the fetch fails at the size header with
+/// `SizeLimitExceeded(blob_size)` before reading any content chunks.
+/// `max_size` of `u64::MAX` means no extra limit on the returned slice beyond
+/// `length`; `timeout_ms` of 0 means no timeout.
+///
+/// Returns immediately; the transfer runs on the node's runtime and can be
+/// cancelled with `iroh_cancel_token_cancel(cancel_token)`.
+///
+/// # Safety
+/// - `conn_handle` must be a valid connection handle from `iroh_connect_to_node`
+///   that is not destroyed before this function returns
+/// - `hash_hex` must be a valid null-terminated UTF-8 string (64 hex characters)
+/// - `cancel_token` is nullable; if non-null must come from `iroh_cancel_token_new`
+/// - `callback` must have valid function pointers
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn iroh_connection_fetch_range(
+    conn_handle: *const IrohConnectionHandle,
+    hash_hex: *const c_char,
+    offset: u64,
+    length: u64,
+    max_blob_size: u64,
+    max_size: u64,
+    timeout_ms: u64,
+    cancel_token: *const IrohCancelToken,
+    callback: IrohFetchRangeCallback,
+) {
+    let completion = FetchRangeCompletion {
+        userdata: callback.userdata as usize,
+        on_progress: callback.on_progress,
+        on_success: callback.on_success,
+        on_failure: callback.on_failure,
+        done: false,
+    };
+
+    ffi_catch_completion("iroh_connection_fetch_range", completion, |slot| {
+        let hash = match (|| {
+            if conn_handle.is_null() {
+                return Err("connection handle cannot be null".to_string());
+            }
+            let hash = parse_blob_hash(unsafe { required_str(hash_hex, "hash_hex") }?)?;
+            if offset.checked_add(length).is_none() {
+                return Err(format!(
+                    "Byte range offset ({offset}) + length ({length}) overflows u64"
+                ));
+            }
+            Ok(hash)
+        })() {
+            Ok(hash) => hash,
+            Err(message) => {
+                slot.finish(|c| c.fail(IrohOperationErrorCode::Failed, 0, message));
+                return;
+            }
+        };
+
+        let conn_wrapper = unsafe { &*(conn_handle as *const crate::node::IrohConnection) };
+        if conn_wrapper.is_shutting_down() {
+            slot.finish(|c| c.fail(IrohOperationErrorCode::NodeShutDown, 0, "node shut down"));
+            return;
+        }
+        if conn_wrapper.is_closed() {
+            slot.finish(|c| {
+                c.fail(
+                    IrohOperationErrorCode::ConnectionClosed,
+                    0,
+                    "connection closed",
+                )
+            });
+            return;
+        }
+
+        let token = operation_token(cancel_token);
+        let conn = conn_wrapper.connection().clone();
+        let closed = conn_wrapper.closed_token();
+        let shutdown = conn_wrapper.shutdown_token();
+        let Some(completion) = slot.take() else {
+            return;
+        };
+        conn_wrapper.runtime().spawn(async move {
+            match CatchUnwindFuture(crate::node::run_cancellable_on_connection(
+                crate::node::get_byte_range_on(
+                    &conn,
+                    hash,
+                    offset,
+                    length,
+                    max_blob_size,
+                    max_size,
+                    timeout_ms,
+                    &token,
+                    |downloaded, total| completion.progress(downloaded, total),
+                ),
+                &token,
+                &closed,
+                &shutdown,
+            ))
+            .await
+            {
+                Ok(Ok(range)) => completion.succeed(range.bytes, range.blob_size),
+                Ok(Err(e)) => {
+                    let (code, size) = operation_error_code(&e);
+                    completion.fail(code, size, e.to_string());
+                }
+                Err(payload) => {
+                    log_panic("iroh_connection_fetch_range", payload);
+                    completion.fail_panic();
+                }
+            }
+        });
+    });
+}
+
+/// Fetch the whole raw blob `hash_hex` straight into `destination_path` over an
+/// existing reusable QUIC connection (`conn_handle`).
+///
+/// Same verification, atomic temp-file rename, and `max_size` enforcement as
+/// `iroh_fetch_from_node`, without opening or closing the QUIC connection.
+/// `timeout_ms` of 0 means no timeout.
+///
+/// # Safety
+/// - `conn_handle` must be a valid connection handle from `iroh_connect_to_node`
+///   that is not destroyed before this function returns
+/// - `hash_hex` and `destination_path` must be valid null-terminated UTF-8 strings
+/// - `cancel_token` is nullable; if non-null must come from `iroh_cancel_token_new`
+/// - `callback` must have valid function pointers
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn iroh_connection_fetch_to_path(
+    conn_handle: *const IrohConnectionHandle,
+    hash_hex: *const c_char,
+    destination_path: *const c_char,
+    max_size: u64,
+    timeout_ms: u64,
+    cancel_token: *const IrohCancelToken,
+    callback: IrohFetchCallback,
+) {
+    let completion = FetchCompletion {
+        userdata: callback.userdata as usize,
+        on_progress: callback.on_progress,
+        on_success: callback.on_success,
+        on_failure: callback.on_failure,
+        done: false,
+    };
+
+    ffi_catch_completion("iroh_connection_fetch_to_path", completion, |slot| {
+        let parsed = (|| {
+            if conn_handle.is_null() {
+                return Err("connection handle cannot be null".to_string());
+            }
+            let hash = parse_blob_hash(unsafe { required_str(hash_hex, "hash_hex") }?)?;
+            let destination =
+                PathBuf::from(unsafe { required_str(destination_path, "destination_path") }?);
+            Ok((hash, destination))
+        })();
+
+        let (hash, destination) = match parsed {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                slot.finish(|c| c.fail(IrohOperationErrorCode::Failed, 0, message));
+                return;
+            }
+        };
+
+        let conn_wrapper = unsafe { &*(conn_handle as *const crate::node::IrohConnection) };
+        if conn_wrapper.is_shutting_down() {
+            slot.finish(|c| c.fail(IrohOperationErrorCode::NodeShutDown, 0, "node shut down"));
+            return;
+        }
+        if conn_wrapper.is_closed() {
+            slot.finish(|c| {
+                c.fail(
+                    IrohOperationErrorCode::ConnectionClosed,
+                    0,
+                    "connection closed",
+                )
+            });
+            return;
+        }
+
+        let token = operation_token(cancel_token);
+        let conn = conn_wrapper.connection().clone();
+        let closed = conn_wrapper.closed_token();
+        let shutdown = conn_wrapper.shutdown_token();
+        let Some(completion) = slot.take() else {
+            return;
+        };
+        conn_wrapper.runtime().spawn(async move {
+            match CatchUnwindFuture(crate::node::run_cancellable_on_connection(
+                crate::node::fetch_to_path_on(
+                    &conn,
+                    hash,
+                    &destination,
+                    max_size,
+                    timeout_ms,
+                    &token,
+                    |downloaded, total| completion.progress(downloaded, total),
+                ),
+                &token,
+                &closed,
+                &shutdown,
+            ))
+            .await
+            {
+                Ok(Ok(size)) => completion.succeed(size),
+                Ok(Err(e)) => {
+                    let (code, size) = operation_error_code(&e);
+                    completion.fail(code, size, e.to_string());
+                }
+                Err(payload) => {
+                    log_panic("iroh_connection_fetch_to_path", payload);
+                    completion.fail_panic();
+                }
+            }
+        });
+    });
+}
+
+/// Get the QUIC-authenticated remote endpoint ID of a reusable connection as
+/// 64 lowercase hex characters. Returns null if `conn_handle` is null.
+///
+/// The caller must free the result with `iroh_string_free`.
+///
+/// # Safety
+/// - `conn_handle` must be a live pointer from `iroh_connect_to_node` (or null)
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn iroh_connection_remote_id(
+    conn_handle: *const IrohConnectionHandle,
+) -> *mut c_char {
+    ffi_catch_or("iroh_connection_remote_id", std::ptr::null_mut(), || {
+        if conn_handle.is_null() {
+            return std::ptr::null_mut();
+        }
+        let conn = unsafe { &*(conn_handle as *const crate::node::IrohConnection) };
+        c_string(conn.remote_node_id())
+    })
+}
+
+/// Whether the reusable QUIC connection is closed (locally, by the peer / idle
+/// timeout, or because its owning node shut down). Returns `true` if null.
+///
+/// # Safety
+/// - `conn_handle` must be a live pointer from `iroh_connect_to_node` (or null)
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn iroh_connection_is_closed(
+    conn_handle: *const IrohConnectionHandle,
+) -> bool {
+    ffi_catch_or("iroh_connection_is_closed", true, || {
+        if conn_handle.is_null() {
+            return true;
+        }
+        let conn = unsafe { &*(conn_handle as *const crate::node::IrohConnection) };
+        conn.is_closed()
+    })
+}
+
+/// Proactively close a reusable QUIC connection and abort any in-flight
+/// operations on it. Idempotent and thread-safe; does not free `conn_handle`
+/// (call `iroh_connection_destroy` once nothing references the handle).
+///
+/// # Safety
+/// - `conn_handle` must be a live pointer from `iroh_connect_to_node` (or null)
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn iroh_connection_close(conn_handle: *const IrohConnectionHandle) {
+    ffi_catch_or("iroh_connection_close", (), || {
+        if !conn_handle.is_null() {
+            let conn = unsafe { &*(conn_handle as *const crate::node::IrohConnection) };
+            conn.close();
+        }
+    });
+}
+
+/// Destroy a reusable QUIC connection handle and free its memory.
+///
+/// Closes the underlying QUIC connection if not already closed. Safe to call
+/// even after the owning `IrohNode` has been closed or destroyed.
+///
+/// # Safety
+/// - `conn_handle` must come from `iroh_connect_to_node` (or be null) and must
+///   not be used by any thread during or after this call
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn iroh_connection_destroy(conn_handle: *mut IrohConnectionHandle) {
+    ffi_catch_or("iroh_connection_destroy", (), || {
+        if !conn_handle.is_null() {
+            drop(unsafe { Box::from_raw(conn_handle as *mut crate::node::IrohConnection) });
+        }
     });
 }
 
@@ -2322,6 +2772,101 @@ impl Drop for FetchCompletion {
     }
 }
 
+/// Delivers the outcome of `iroh_connect_to_node` to its callback exactly once.
+struct ConnectCompletion {
+    userdata: usize,
+    on_success: extern "C" fn(userdata: *mut c_void, handle: *mut IrohConnectionHandle),
+    on_failure:
+        extern "C" fn(userdata: *mut c_void, code: IrohOperationErrorCode, error: *const c_char),
+    done: bool,
+}
+
+impl ConnectCompletion {
+    fn succeed(mut self, handle: *mut IrohConnectionHandle) {
+        self.done = true;
+        (self.on_success)(self.userdata as *mut c_void, handle);
+    }
+
+    fn fail(mut self, code: IrohOperationErrorCode, message: impl Into<String>) {
+        let err = c_string(message.into());
+        self.done = true;
+        (self.on_failure)(self.userdata as *mut c_void, code, err);
+    }
+}
+
+impl FailOnPanic for ConnectCompletion {
+    fn fail_panic(self) {
+        self.fail(IrohOperationErrorCode::Failed, INTERNAL_PANIC_MESSAGE);
+    }
+}
+
+impl Drop for ConnectCompletion {
+    fn drop(&mut self) {
+        if !self.done {
+            self.done = true;
+            (self.on_failure)(
+                self.userdata as *mut c_void,
+                IrohOperationErrorCode::NodeShutDown,
+                c_string("node shut down"),
+            );
+        }
+    }
+}
+
+/// Delivers the outcome of `iroh_connection_fetch_range` to its callback exactly once.
+struct FetchRangeCompletion {
+    userdata: usize,
+    on_progress: Option<extern "C" fn(userdata: *mut c_void, downloaded: u64, total: u64)>,
+    on_success: extern "C" fn(userdata: *mut c_void, bytes: IrohOwnedBytes, blob_size: u64),
+    on_failure: extern "C" fn(
+        userdata: *mut c_void,
+        code: IrohOperationErrorCode,
+        size: u64,
+        error: *const c_char,
+    ),
+    done: bool,
+}
+
+impl FetchRangeCompletion {
+    fn progress(&self, downloaded: u64, total: u64) {
+        if let Some(on_progress) = self.on_progress {
+            on_progress(self.userdata as *mut c_void, downloaded, total);
+        }
+    }
+
+    fn succeed(mut self, bytes: Vec<u8>, blob_size: u64) {
+        let owned = into_owned_bytes(bytes);
+        self.done = true;
+        (self.on_success)(self.userdata as *mut c_void, owned, blob_size);
+    }
+
+    fn fail(mut self, code: IrohOperationErrorCode, size: u64, message: impl Into<String>) {
+        let err = c_string(message.into());
+        self.done = true;
+        (self.on_failure)(self.userdata as *mut c_void, code, size, err);
+    }
+}
+
+impl FailOnPanic for FetchRangeCompletion {
+    fn fail_panic(self) {
+        self.fail(IrohOperationErrorCode::Failed, 0, INTERNAL_PANIC_MESSAGE);
+    }
+}
+
+impl Drop for FetchRangeCompletion {
+    fn drop(&mut self) {
+        if !self.done {
+            self.done = true;
+            (self.on_failure)(
+                self.userdata as *mut c_void,
+                IrohOperationErrorCode::NodeShutDown,
+                0,
+                c_string("node shut down"),
+            );
+        }
+    }
+}
+
 /// Delivers the outcome of a file push to its callback exactly once (see `FetchCompletion`).
 struct PushFileCompletion {
     userdata: usize,
@@ -2935,6 +3480,7 @@ fn operation_error_code(e: &crate::node::OperationError) -> (IrohOperationErrorC
         OperationError::Cancelled => (IrohOperationErrorCode::Cancelled, 0),
         OperationError::NodeShutDown => (IrohOperationErrorCode::NodeShutDown, 0),
         OperationError::TimedOut => (IrohOperationErrorCode::TimedOut, 0),
+        OperationError::ConnectionClosed => (IrohOperationErrorCode::ConnectionClosed, 0),
         OperationError::Failed(_) => (IrohOperationErrorCode::Failed, 0),
     }
 }
@@ -3737,9 +4283,232 @@ mod tests {
         }
 
         assert!(
-            exports.len() >= 32,
-            "expected at least 32 extern \"C\" exports, found {}: {exports:?}",
+            exports.len() >= 39,
+            "expected at least 39 extern \"C\" exports, found {}: {exports:?}",
             exports.len()
         );
+    }
+
+    #[test]
+    fn test_ffi_connection_connect_range_and_destroy_after_node_close() {
+        use std::sync::mpsc;
+
+        let (dir_server, dir_client) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server =
+            IrohNode::new(dir_server.path().to_path_buf(), false, None, true, false).unwrap();
+        let payload: Vec<u8> = (0..50_000).map(|i| (i % 251) as u8).collect();
+        let hash = server
+            .runtime()
+            .block_on(async { server.store().add_slice(&payload).await })
+            .unwrap()
+            .hash;
+        let hash_cstr = CString::new(hash.to_hex().to_string()).unwrap();
+        let server_id_cstr = CString::new(server.endpoint_id()).unwrap();
+        let addrs: Vec<CString> = server
+            .info()
+            .unwrap()
+            .direct_addrs
+            .into_iter()
+            .map(|a| CString::new(a).unwrap())
+            .collect();
+        let addr_ptrs: Vec<*const c_char> = addrs.iter().map(|a| a.as_ptr()).collect();
+
+        let client = Box::into_raw(Box::new(
+            IrohNode::new(dir_client.path().to_path_buf(), false, None, false, false).unwrap(),
+        )) as *mut IrohNodeHandle;
+
+        // Connect via FFI.
+        let (conn_tx, conn_rx) = mpsc::channel::<Result<usize, IrohOperationErrorCode>>();
+        extern "C" fn on_conn_ok(userdata: *mut c_void, handle: *mut IrohConnectionHandle) {
+            let tx = unsafe {
+                Box::from_raw(userdata as *mut mpsc::Sender<Result<usize, IrohOperationErrorCode>>)
+            };
+            let _ = tx.send(Ok(handle as usize));
+        }
+        extern "C" fn on_conn_err(
+            userdata: *mut c_void,
+            code: IrohOperationErrorCode,
+            err: *const c_char,
+        ) {
+            unsafe { iroh_string_free(err as *mut c_char) };
+            let tx = unsafe {
+                Box::from_raw(userdata as *mut mpsc::Sender<Result<usize, IrohOperationErrorCode>>)
+            };
+            let _ = tx.send(Err(code));
+        }
+
+        unsafe {
+            iroh_connect_to_node(
+                client,
+                server_id_cstr.as_ptr(),
+                std::ptr::null(),
+                addr_ptrs.as_ptr(),
+                addr_ptrs.len(),
+                0,
+                std::ptr::null(),
+                IrohConnectCallback {
+                    userdata: Box::into_raw(Box::new(conn_tx)) as *mut c_void,
+                    on_success: on_conn_ok,
+                    on_failure: on_conn_err,
+                },
+            );
+        }
+        let conn_handle = conn_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap() as *mut IrohConnectionHandle;
+        assert!(!unsafe { iroh_connection_is_closed(conn_handle) });
+
+        // Authenticated remote endpoint ID matches server's endpoint ID.
+        let remote_id_ptr = unsafe { iroh_connection_remote_id(conn_handle) };
+        assert!(!remote_id_ptr.is_null());
+        let remote_id = unsafe { CStr::from_ptr(remote_id_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { iroh_string_free(remote_id_ptr) };
+        assert_eq!(remote_id, server.endpoint_id());
+        assert!(unsafe { iroh_connection_remote_id(std::ptr::null()) }.is_null());
+
+        // Fetch two ranges on the same connection handle.
+        type RangeResult = Result<(Vec<u8>, u64), (IrohOperationErrorCode, u64)>;
+        extern "C" fn on_range_ok(userdata: *mut c_void, bytes: IrohOwnedBytes, blob_size: u64) {
+            let slice = if bytes.data.is_null() || bytes.len == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(bytes.data, bytes.len) }.to_vec()
+            };
+            iroh_bytes_free(bytes);
+            let tx = unsafe { Box::from_raw(userdata as *mut mpsc::Sender<RangeResult>) };
+            let _ = tx.send(Ok((slice, blob_size)));
+        }
+        extern "C" fn on_range_err(
+            userdata: *mut c_void,
+            code: IrohOperationErrorCode,
+            size: u64,
+            err: *const c_char,
+        ) {
+            unsafe { iroh_string_free(err as *mut c_char) };
+            let tx = unsafe { Box::from_raw(userdata as *mut mpsc::Sender<RangeResult>) };
+            let _ = tx.send(Err((code, size)));
+        }
+
+        for &(offset, length) in &[(100u64, 250u64), (16_380u64, 200u64)] {
+            let (tx, rx) = mpsc::channel::<RangeResult>();
+            unsafe {
+                iroh_connection_fetch_range(
+                    conn_handle,
+                    hash_cstr.as_ptr(),
+                    offset,
+                    length,
+                    u64::MAX,
+                    u64::MAX,
+                    0,
+                    std::ptr::null(),
+                    IrohFetchRangeCallback {
+                        userdata: Box::into_raw(Box::new(tx)) as *mut c_void,
+                        on_progress: None,
+                        on_success: on_range_ok,
+                        on_failure: on_range_err,
+                    },
+                );
+            }
+            let (got, total) = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            assert_eq!(total, payload.len() as u64);
+            assert_eq!(got, &payload[offset as usize..(offset + length) as usize]);
+        }
+
+        // Close owning node BEFORE using/destroying conn_handle: must report NodeShutDown and not UAF.
+        let (close_tx, close_rx) = mpsc::channel::<Result<(), String>>();
+        extern "C" fn close_ok(userdata: *mut c_void) {
+            let tx = unsafe { Box::from_raw(userdata as *mut mpsc::Sender<Result<(), String>>) };
+            let _ = tx.send(Ok(()));
+        }
+        extern "C" fn close_err(userdata: *mut c_void, err: *const c_char) {
+            let msg = unsafe { CStr::from_ptr(err) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { iroh_string_free(err as *mut c_char) };
+            let tx = unsafe { Box::from_raw(userdata as *mut mpsc::Sender<Result<(), String>>) };
+            let _ = tx.send(Err(msg));
+        }
+        iroh_node_close(
+            client,
+            IrohCloseCallback {
+                userdata: Box::into_raw(Box::new(close_tx)) as *mut c_void,
+                on_complete: close_ok,
+                on_failure: close_err,
+            },
+        );
+        close_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+
+        assert!(unsafe { iroh_connection_is_closed(conn_handle) });
+        let (tx, rx) = mpsc::channel::<RangeResult>();
+        unsafe {
+            iroh_connection_fetch_range(
+                conn_handle,
+                hash_cstr.as_ptr(),
+                0,
+                16,
+                u64::MAX,
+                u64::MAX,
+                0,
+                std::ptr::null(),
+                IrohFetchRangeCallback {
+                    userdata: Box::into_raw(Box::new(tx)) as *mut c_void,
+                    on_progress: None,
+                    on_success: on_range_ok,
+                    on_failure: on_range_err,
+                },
+            );
+        }
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            Err((IrohOperationErrorCode::NodeShutDown, 0))
+        );
+
+        unsafe {
+            iroh_connection_close(conn_handle);
+            iroh_connection_destroy(conn_handle);
+        }
+
+        // Also verify `iroh_node_destroy` followed by `iroh_connection_destroy` is safe.
+        let dir_client2 = tempfile::tempdir().unwrap();
+        let client2 = Box::into_raw(Box::new(
+            IrohNode::new(dir_client2.path().to_path_buf(), false, None, false, false).unwrap(),
+        )) as *mut IrohNodeHandle;
+        let (conn2_tx, conn2_rx) = mpsc::channel::<Result<usize, IrohOperationErrorCode>>();
+        unsafe {
+            iroh_connect_to_node(
+                client2,
+                server_id_cstr.as_ptr(),
+                std::ptr::null(),
+                addr_ptrs.as_ptr(),
+                addr_ptrs.len(),
+                0,
+                std::ptr::null(),
+                IrohConnectCallback {
+                    userdata: Box::into_raw(Box::new(conn2_tx)) as *mut c_void,
+                    on_success: on_conn_ok,
+                    on_failure: on_conn_err,
+                },
+            );
+        }
+        let conn2_handle = conn2_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap() as *mut IrohConnectionHandle;
+        iroh_node_destroy(client2);
+        unsafe {
+            iroh_connection_destroy(conn2_handle);
+        }
+
+        server.shutdown().unwrap();
     }
 }
