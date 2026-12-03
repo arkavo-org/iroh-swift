@@ -453,12 +453,14 @@ struct FetchFromNodeTests {
         let serverID = try await server.node.endpointID()
         let addrs = try await server.node.info().directAddrs
 
-        // A small refused push can still report success (the pusher does not
-        // see the refusal), so its outcome is not part of the contract.
+        // Both small and large refused pushes fail with pushFailed (iroh-blobs
+        // 0.105+ reads its side of the stream and surfaces ERR_PERMISSION).
         let small = Data("refused push".utf8)
-        _ = try? await client.node.pushToNode(nodeId: serverID, directAddrs: addrs, data: small)
+        let smallError = await #expect(throws: IrohError.self) {
+            try await client.node.pushToNode(nodeId: serverID, directAddrs: addrs, data: small)
+        }
+        #expect(smallError?.isPushFailed == true, "got \(String(describing: smallError))")
 
-        // A larger one fails: the server stops the stream while it is being written.
         let large = testData(count: 2 * 1024 * 1024 + 3)
         let source = out.appendingPathComponent("large.bin")
         try large.write(to: source)

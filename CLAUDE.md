@@ -42,8 +42,8 @@ Three-layer design with FFI boundary:
 ```
 Swift Layer (IrohSwift)           Rust FFI Layer                Iroh Libraries
 ┌─────────────────────┐          ┌────────────────────┐        ┌────────────────────┐
-│ IrohNode (actor)    │──C ABI──▶│ ffi.rs (callbacks) │───────▶│ iroh 1.4.1         │
-│ IrohConfig          │          │ node.rs (IrohNode) │        │ iroh-blobs 0.104.1 │
+│ IrohNode (actor)    │──C ABI──▶│ ffi.rs (callbacks) │───────▶│ iroh 1.6.0         │
+│ IrohConfig          │          │ node.rs (IrohNode) │        │ iroh-blobs 0.105.0 │
 │ IrohError           │          └────────────────────┘        │ tokio runtime      │
 └─────────────────────┘                                        └────────────────────┘
 ```
@@ -80,12 +80,13 @@ Swift Layer (IrohSwift)           Rust FFI Layer                Iroh Libraries
 - Serving nodes refuse pushes unless `IrohConfig.acceptsPushes` (default `false`): the
   provider `EventMask` is `DEFAULT` (`push: Disabled`) or `push: Notify` when accepted.
   iroh-blobs 0.103.1+ applies each mask field to its own request type (before #270,
-  `mask.get` governed pushes too). A refused push writes nothing, but the pusher is not
-  reliably told: its client stops reading at once and never sees the `ERR_PERMISSION`
-  reset. A tiny blob, written in one go, reports success; one still being written when
-  the provider's STOP_SENDING arrives fails with "sending stopped by peer" (1 MiB
-  already fails on localhost; a race for sizes in between). `acceptsPushes` without
-  `servesBlobs` is rejected (`invalidConfiguration`; node creation fails on the Rust side).
+  `mask.get` governed pushes too). A refused push writes nothing and fails with
+  `pushFailed` regardless of size: since iroh-blobs 0.105 the push client reads its
+  side of the stream to the end and sees the provider's `ERR_PERMISSION` reset (or
+  "stopped by peer" if the provider stops the stream while a larger blob is still
+  being written). Older pushers (< 0.10.0) may still see a small refused push succeed.
+  `acceptsPushes` without `servesBlobs` is rejected (`invalidConfiguration`; node
+  creation fails on the Rust side).
   The provider event channel is always drained: the provider awaits each send.
 - Pushes (Data and file) leave a tagged blob in the local store; file push imports
   with `ImportMode::Copy` (needs free space for a copy).
