@@ -1768,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "iroh-swift-ffi"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "bao-tree",
