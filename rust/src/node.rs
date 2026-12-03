@@ -2200,17 +2200,17 @@ mod tests {
     }
 
     /// A serving node with the default config (`accepts_pushes: false`) refuses
-    /// pushes: nothing lands in its store, whatever the size.
-    ///
-    /// The pusher is not told reliably. iroh-blobs' push client stops reading its
-    /// side of the stream at once, so it never sees the provider's
-    /// `ERR_PERMISSION` reset; it only fails if the provider drops the stream
-    /// (STOP_SENDING) while the client is still writing. A blob small enough to
-    /// be written in one go reports success; one still being written when the
-    /// STOP_SENDING arrives fails with "sending stopped by peer" (a race for
-    /// mid-size blobs, 1 MiB already fails on localhost; certain once the client
-    /// waits for flow-control credit). If the small push starts failing, the
-    /// pusher now learns about refusals: update the docs that say it may not.
+    /// pushes: nothing lands in its store, whatever the size, and the pusher is
+    /// told. Since iroh-blobs 0.105 the push client reads its side of the stream
+    /// to the end, so it sees the provider's `ERR_PERMISSION` reset; a blob still
+    /// being written when the provider stops the stream fails with "stopped by
+    /// peer" instead.
+    /// Whether a push error is the provider refusing it: a reset with
+    /// `ERR_PERMISSION` (error 1), or a stop while the blob was still being written.
+    fn refused(error: &str) -> bool {
+        error.contains("reset by peer: error 1") || error.contains("stopped by peer")
+    }
+
     #[test]
     fn test_serving_node_refuses_pushes_by_default() {
         let (dir_a, dir_b, out) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
@@ -2222,11 +2222,11 @@ mod tests {
         let small = b"refused push";
         let small_result = client.push_to_node(&server_id, None, small, &addrs);
         match small_result {
-            Ok(hash) => assert_eq!(hash, blake3_hex(small)),
             Err(error) => assert!(
-                format!("{error:#}").contains("stopped by peer"),
+                refused(&format!("{error:#}")),
                 "unexpected error for small refused push: {error:#}"
             ),
+            Ok(hash) => panic!("expected the small refused push to fail, got {hash}"),
         }
 
         let large = test_bytes(2 * 1024 * 1024 + 3);
@@ -2239,7 +2239,7 @@ mod tests {
                 .block_on(push_path(client.endpoint(), client.store(), &source, addr));
         match large_result {
             Err(OperationError::Failed(error)) => assert!(
-                format!("{error:#}").contains("stopped by peer"),
+                refused(&format!("{error:#}")),
                 "unexpected error: {error:#}"
             ),
             other => panic!("expected the large refused push to fail, got {other:?}"),

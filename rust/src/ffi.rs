@@ -756,8 +756,7 @@ pub extern "C" fn iroh_put_with_options(
 /// and pushes the blob. Returns the blob hash as a hex string on success.
 ///
 /// The remote must accept pushes (`accepts_pushes` on an iroh-swift node). A
-/// node that refuses them stores nothing; the pusher is not reliably told (a
-/// small blob can still report success, a larger one fails).
+/// node that refuses them stores nothing, and the push fails.
 ///
 /// # Safety
 /// - `handle` must be a valid node handle
