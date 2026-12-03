@@ -29,8 +29,8 @@ public struct IrohConfig: Sendable {
     /// Only meaningful when `servesBlobs` is `true`; setting it on a client-only
     /// node fails `validate()` with `IrohError.invalidConfiguration`. When `false`,
     /// a serving node refuses push requests and writes nothing; peers can still
-    /// download its blobs. A peer pushing to it is not reliably told: a small
-    /// push can report success even though nothing was stored.
+    /// download its blobs. A peer pushing to it gets an error, though a peer on
+    /// iroh-swift before 0.10.0 may still see a small push succeed.
     /// Default: false, because accepting pushes lets any peer that can reach the
     /// node write to its disk.
     public var acceptsPushes: Bool

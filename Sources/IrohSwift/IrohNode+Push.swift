@@ -9,8 +9,7 @@ extension IrohNode {
     ///
     /// The remote node must accept pushes (an `IrohNode` created with
     /// `acceptsPushes: true`, or a server that enables them). A node that refuses
-    /// pushes stores nothing, and the pusher is not reliably told: a small blob
-    /// can still return its hash; a larger one fails with `IrohError.pushFailed`.
+    /// pushes stores nothing, and the push fails with `IrohError.pushFailed`.
     ///
     /// - Parameters:
     ///   - nodeId: The remote node ID as a hex string.

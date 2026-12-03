@@ -186,10 +186,10 @@ let inbox = try await IrohNode(config: IrohConfig(servesBlobs: true, acceptsPush
 ```
 
 `acceptsPushes` without `servesBlobs` throws `IrohError.invalidConfiguration`.
-A node that refuses a push stores nothing, but the pusher is not reliably told:
-a small blob can still return its hash, while a larger one fails with
-`IrohError.pushFailed`. Confirm delivery out of band (for example by fetching
-the hash back) when it matters.
+A node that refuses a push stores nothing, and the push fails with
+`IrohError.pushFailed`. A pusher on iroh-swift before 0.10.0 is not reliably
+told: a small push can still return its hash, so on older versions confirm
+delivery out of band (for example by fetching the hash back) when it matters.
 
 ### Blob Pinning
 
