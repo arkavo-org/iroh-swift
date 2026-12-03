@@ -14,7 +14,11 @@ name = "iroh_swift"
 # Same wire lines as the backend: https://github.com/arkavo-org/tdf-iroh-s3 (iroh 1.x, iroh-blobs 0.104).
 # iroh-blobs 0.104.1 removes the `.obao4` file of an inlined outboard once an import
 # completes (n0-computer/iroh-blobs#334); 0.104.0 leaked it.
-iroh = "1.4.1"
+# tls-aws-lc-rs in place of the default tls-ring: post-quantum key exchange
+# (ML-KEM-1024 first, see `pq_tls`) for QUIC, relay and DNS-over-HTTPS.
+iroh = { version = "1.4.1", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
+# The aws-lc-rs provider handed to the endpoint (same rustls line iroh uses).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 iroh-blobs = { version = "0.104.1", features = ["fs-store"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "io-util", "time", "macros"] }
 tokio-util = "0.7"

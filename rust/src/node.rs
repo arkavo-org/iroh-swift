@@ -210,8 +210,9 @@ impl IrohNode {
             }
 
             // Build endpoint with relay configuration and in-memory ticket lookup
-            let mut builder =
-                Endpoint::builder(presets::N0).address_lookup(memory_lookup.clone());
+            let mut builder = Endpoint::builder(presets::N0)
+                .crypto_provider(std::sync::Arc::new(crate::pq_tls::provider()))
+                .address_lookup(memory_lookup.clone());
             if !relay_enabled {
                 builder = builder.relay_mode(RelayMode::Disabled);
             } else if let Some(url) = custom_relay_url {
@@ -3633,6 +3634,7 @@ mod tests {
 
         let (err, client_err_msg) = client.runtime().block_on(async {
             let fake_server = Endpoint::builder(presets::N0)
+                .crypto_provider(std::sync::Arc::new(crate::pq_tls::provider()))
                 .relay_mode(RelayMode::Disabled)
                 .alpns(vec![BLOBS_ALPN.to_vec()])
                 .bind()
