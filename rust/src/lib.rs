@@ -8,6 +8,7 @@
 
 mod ffi;
 mod node;
+mod pq_tls;
 mod resolve;
 
 pub use ffi::*;
