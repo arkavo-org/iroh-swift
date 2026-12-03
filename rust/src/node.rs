@@ -2199,18 +2199,18 @@ mod tests {
         server.shutdown().unwrap();
     }
 
-    /// A serving node with the default config (`accepts_pushes: false`) refuses
-    /// pushes: nothing lands in its store, whatever the size, and the pusher is
-    /// told. Since iroh-blobs 0.105 the push client reads its side of the stream
-    /// to the end, so it sees the provider's `ERR_PERMISSION` reset; a blob still
-    /// being written when the provider stops the stream fails with "stopped by
-    /// peer" instead.
     /// Whether a push error is the provider refusing it: a reset with
     /// `ERR_PERMISSION` (error 1), or a stop while the blob was still being written.
     fn refused(error: &str) -> bool {
         error.contains("reset by peer: error 1") || error.contains("stopped by peer")
     }
 
+    /// A serving node with the default config (`accepts_pushes: false`) refuses
+    /// pushes: nothing lands in its store, whatever the size, and the pusher is
+    /// told. Since iroh-blobs 0.105 the push client reads its side of the stream
+    /// to the end, so it sees the provider's `ERR_PERMISSION` reset; a blob still
+    /// being written when the provider stops the stream fails with "stopped by
+    /// peer" instead.
     #[test]
     fn test_serving_node_refuses_pushes_by_default() {
         let (dir_a, dir_b, out) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());

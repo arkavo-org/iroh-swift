@@ -279,8 +279,8 @@ IROH_LOCAL_DEV=1 swift test
 ```
 Swift Layer (IrohSwift)           Rust FFI Layer              Iroh Libraries
 ┌─────────────────────┐          ┌──────────────────┐        ┌────────────────────┐
-│ IrohNode (actor)    │──C ABI──▶│ ffi.rs           │───────▶│ iroh 1.4.1         │
-│ IrohConfig          │          │ node.rs          │        │ iroh-blobs 0.104.1 │
+│ IrohNode (actor)    │──C ABI──▶│ ffi.rs           │───────▶│ iroh 1.6.0         │
+│ IrohConfig          │          │ node.rs          │        │ iroh-blobs 0.105.0 │
 └─────────────────────┘          └──────────────────┘        └────────────────────┘
 ```
 
@@ -344,7 +344,8 @@ existing `ip:port` addresses behave as before.
 
 | iroh-swift | iroh | iroh-blobs | iroh-docs |
 |------------|------|------------|-----------|
-| 0.8.x | 1.4.1 (+ iroh-mainline-address-lookup 0.6) | 0.104.1 | - |
+| 0.10.x | 1.6.0 (+ iroh-mainline-address-lookup 0.6) | 0.105.0 | - |
+| 0.8.x – 0.9.x | 1.4.1 (+ iroh-mainline-address-lookup 0.6) | 0.104.1 | - |
 | 0.7.x | 1.4.1 (+ iroh-mainline-address-lookup 0.6) | 0.103.1 | 0.101 |
 | 0.6.x | 1.3.0 (+ iroh-mainline-address-lookup 0.6) | 0.103.1 | 0.101 |
 | 0.5.x | 1.1.0 | 0.103 | 0.101 |
